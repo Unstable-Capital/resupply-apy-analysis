@@ -1,0 +1,457 @@
+import { DatabaseClient } from '../db/client';
+import { DefiLlamaFetcher } from '../fetchers/defillama';
+import { EmissionsCalculator, createEmissionsCalculatorFromEnv, PairEmissionsAPY } from './emissions-calculator';
+import { PAIRS, getPairByAddress, RATE_PRECISION, SECONDS_PER_YEAR, DEFAULT_MAX_LEVERAGE } from '../config/contracts';
+import { RealReturnResult, PairSummary } from '../types';
+
+// Default RSUP price if we can't fetch it (in USD)
+const DEFAULT_RSUP_PRICE = 0.10;
+
+// Protocol fee change date: July 15, 2025
+// Before: 0.5% protocol fee (50% of 1% total fee)
+// After: 0.2% protocol fee (20% of 1% total fee)
+const PROTOCOL_FEE_CHANGE_TIMESTAMP = Math.floor(new Date('2025-07-15T00:00:00Z').getTime() / 1000);
+const OLD_PROTOCOL_FEE_SHARE = 0.5; // 50% of total fee
+const NEW_PROTOCOL_FEE_SHARE = 0.2; // 20% of total fee
+const TOTAL_REDEMPTION_FEE = 0.01; // 1%
+
+export class RealReturnAnalyzer {
+  private db: DatabaseClient;
+  private defiLlama: DefiLlamaFetcher;
+  private emissionsCalculator: EmissionsCalculator | null;
+  private rsupPrice: number = DEFAULT_RSUP_PRICE;
+
+  constructor(db: DatabaseClient) {
+    this.db = db;
+    this.defiLlama = new DefiLlamaFetcher(db);
+    this.emissionsCalculator = createEmissionsCalculatorFromEnv(db);
+  }
+
+  /**
+   * Set RSUP price for emissions APY calculation
+   */
+  setRSUPPrice(price: number): void {
+    this.rsupPrice = price;
+  }
+
+  /**
+   * Convert rate per second (1e18 precision) to APY percentage
+   */
+  private ratePerSecToAPY(ratePerSec: bigint): number {
+    const rateFloat = Number(ratePerSec) / Number(RATE_PRECISION);
+    const apy = rateFloat * SECONDS_PER_YEAR * 100;
+    return apy;
+  }
+
+  /**
+   * Calculate average borrow APY from interest rate snapshots
+   */
+  private calculateAverageBorrowAPY(
+    pairAddress: string,
+    startTime: number,
+    endTime: number
+  ): { avgAPY: number; count: number } {
+    const rates = this.db.getInterestRates(pairAddress, startTime, endTime);
+
+    if (rates.length === 0) {
+      return { avgAPY: 0, count: 0 };
+    }
+
+    let totalWeight = 0;
+    let weightedSum = 0;
+
+    for (let i = 0; i < rates.length; i++) {
+      const rate = rates[i];
+      const nextTimestamp = i < rates.length - 1 ? rates[i + 1].timestamp : endTime;
+      const duration = nextTimestamp - rate.timestamp;
+
+      if (duration > 0) {
+        const apy = this.ratePerSecToAPY(BigInt(rate.rate_per_sec));
+        weightedSum += apy * duration;
+        totalWeight += duration;
+      }
+    }
+
+    const avgAPY = totalWeight > 0 ? weightedSum / totalWeight : 0;
+    return { avgAPY, count: rates.length };
+  }
+
+  /**
+   * Calculate redemption loss rate.
+   * For each redemption event, calculate: protocol_fee / total_borrow_at_event
+   * Sum all percentages to get cumulative loss rate over the period.
+   * Then annualize based on the period duration.
+   */
+  private calculateRedemptionLossRate(
+    pairAddress: string,
+    startTime: number,
+    endTime: number
+  ): {
+    lossRate: number;  // Annualized loss rate as percentage
+    totalProtocolFees: bigint;
+    eventCount: number;
+  } {
+    const redemptions = this.db.getRedemptions(pairAddress, startTime, endTime);
+
+    if (redemptions.length === 0) {
+      return {
+        lossRate: 0,
+        totalProtocolFees: BigInt(0),
+        eventCount: 0
+      };
+    }
+
+    let cumulativeLossPct = 0;
+    let totalProtocolFees = BigInt(0);
+
+    for (const redemption of redemptions) {
+      const protocolFee = BigInt(redemption.protocol_fee);
+      totalProtocolFees += protocolFee;
+
+      // Get total borrow at the time of the redemption
+      const totalBorrow = this.db.getTotalBorrowAt(pairAddress, redemption.timestamp);
+
+      if (totalBorrow > 0n) {
+        // Calculate loss as percentage: (protocolFee / totalBorrow) * 100
+        const lossPct = Number(protocolFee * 10000n / totalBorrow) / 100;
+        cumulativeLossPct += lossPct;
+      }
+    }
+
+    // Annualize the loss rate
+    const periodDuration = endTime - startTime;
+    const annualizationFactor = SECONDS_PER_YEAR / periodDuration;
+    const annualizedLossRate = cumulativeLossPct * annualizationFactor;
+
+    return {
+      lossRate: annualizedLossRate,
+      totalProtocolFees,
+      eventCount: redemptions.length,
+    };
+  }
+
+  /**
+   * Calculate redemption statistics (legacy method for compatibility)
+   */
+  private calculateRedemptionStats(
+    pairAddress: string,
+    startTime: number,
+    endTime: number
+  ): {
+    totalCollateralFreed: bigint;
+    totalDebtReduction: bigint;
+    eventCount: number;
+  } {
+    const redemptions = this.db.getRedemptions(pairAddress, startTime, endTime);
+
+    if (redemptions.length === 0) {
+      return {
+        totalCollateralFreed: BigInt(0),
+        totalDebtReduction: BigInt(0),
+        eventCount: 0
+      };
+    }
+
+    const totalCollateralFreed = redemptions.reduce(
+      (sum, r) => sum + BigInt(r.collateral_freed),
+      BigInt(0)
+    );
+
+    const totalDebtReduction = redemptions.reduce(
+      (sum, r) => sum + BigInt(r.debt_reduction),
+      BigInt(0)
+    );
+
+    return {
+      totalCollateralFreed,
+      totalDebtReduction,
+      eventCount: redemptions.length,
+    };
+  }
+
+  /**
+   * Get average CRV reward APY for a pair over a time period
+   */
+  private getAverageCRVRewardAPY(
+    pairAddress: string,
+    startTime: number,
+    endTime: number
+  ): number {
+    const mapping = this.db.getPoolMapping(pairAddress);
+    if (!mapping) return 0;
+
+    const rates = this.db.getUnderlyingRates(
+      mapping.defillama_pool_id,
+      startTime,
+      endTime
+    );
+
+    if (rates.length === 0) return 0;
+
+    const totalRewardAPY = rates.reduce((sum, r) => sum + (r.apy_reward ?? 0), 0);
+    return totalRewardAPY / rates.length;
+  }
+
+  /**
+   * Calculate real return for a specific pair over a time period
+   */
+  async calculateRealReturn(
+    pairAddress: string,
+    startDate: Date,
+    endDate: Date
+  ): Promise<RealReturnResult | null> {
+    const pairConfig = getPairByAddress(pairAddress);
+    if (!pairConfig) {
+      console.error(`Unknown pair address: ${pairAddress}`);
+      return null;
+    }
+
+    const startTime = Math.floor(startDate.getTime() / 1000);
+    const endTime = Math.floor(endDate.getTime() / 1000);
+
+    // Get borrow APY from Resupply pair
+    const borrowResult = this.calculateAverageBorrowAPY(pairAddress, startTime, endTime);
+
+    // Get supply APY from underlying pool (base only)
+    const mapping = this.db.getPoolMapping(pairAddress);
+    let supplyAPY = 0;
+    let underlyingCount = 0;
+    if (mapping) {
+      const rates = this.db.getUnderlyingRates(mapping.defillama_pool_id, startTime, endTime);
+      if (rates.length > 0) {
+        supplyAPY = rates.reduce((sum, r) => sum + r.apy_base, 0) / rates.length;
+        underlyingCount = rates.length;
+      }
+    }
+
+    // Get CRV reward APY
+    const crvRewardAPY = this.getAverageCRVRewardAPY(pairAddress, startTime, endTime);
+
+    // Calculate redemption loss rate
+    const redemptionLoss = this.calculateRedemptionLossRate(pairAddress, startTime, endTime);
+
+    // Get RSUP emissions APY (requires RPC)
+    let rsupEmissionsAPY = 0;
+    if (this.emissionsCalculator) {
+      try {
+        const currentAPY = await this.defiLlama.getCurrentAPY(pairAddress);
+        const tvl = currentAPY?.tvlUsd ?? 0;
+
+        if (tvl > 0) {
+          const pairTVLs = new Map<string, number>();
+          pairTVLs.set(pairAddress.toLowerCase(), tvl);
+
+          const emissionsAPYs = await this.emissionsCalculator.calculatePairEmissionsAPY(
+            this.rsupPrice,
+            pairTVLs
+          );
+
+          const pairEmissions = emissionsAPYs.find(
+            e => e.pairAddress === pairAddress.toLowerCase()
+          );
+          rsupEmissionsAPY = pairEmissions?.emissionsAPY ?? 0;
+        }
+      } catch (error) {
+        // RPC not available, skip emissions calculation
+      }
+    }
+
+    const borrowAPY = borrowResult.avgAPY;
+    const spreadAPY = supplyAPY - borrowAPY;
+    const maxLeverage = DEFAULT_MAX_LEVERAGE;
+    const leveragedSpreadAPY = spreadAPY * maxLeverage;
+    const totalRewardsAPY = crvRewardAPY + rsupEmissionsAPY;
+    // Real APY = leveraged spread + rewards - redemption losses
+    const realAPY = leveragedSpreadAPY + totalRewardsAPY - redemptionLoss.lossRate;
+
+    return {
+      pair: pairAddress,
+      pairName: pairConfig.name,
+      period: {
+        start: startDate,
+        end: endDate,
+      },
+      supplyAPY,
+      borrowAPY,
+      spreadAPY,
+      crvRewardAPY,
+      rsupEmissionsAPY,
+      redemptionLossRate: redemptionLoss.lossRate,
+      maxLeverage,
+      leveragedSpreadAPY,
+      totalRewardsAPY,
+      realAPY,
+      dataPoints: {
+        interestRateSnapshots: borrowResult.count,
+        redemptionEvents: redemptionLoss.eventCount,
+        underlyingRateSnapshots: underlyingCount,
+      },
+    };
+  }
+
+  /**
+   * Get summary for all pairs
+   */
+  async getSummary(): Promise<PairSummary[]> {
+    const summaries: PairSummary[] = [];
+
+    // Use last 30 days as default period
+    const endDate = new Date();
+    const startDate = new Date(endDate.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const startTime = Math.floor(startDate.getTime() / 1000);
+    const endTime = Math.floor(endDate.getTime() / 1000);
+
+    // Get pair TVLs from DefiLlama
+    const pairTVLs = new Map<string, number>();
+    for (const [, pairConfig] of Object.entries(PAIRS)) {
+      const pairAddress = pairConfig.address.toLowerCase();
+      const currentAPY = await this.defiLlama.getCurrentAPY(pairAddress);
+      if (currentAPY?.tvlUsd) {
+        pairTVLs.set(pairAddress, currentAPY.tvlUsd);
+      }
+    }
+
+    // Calculate RSUP emissions APY for all pairs
+    let emissionsAPYMap = new Map<string, PairEmissionsAPY>();
+    if (this.emissionsCalculator) {
+      try {
+        const emissionsData = await this.emissionsCalculator.calculatePairEmissionsAPY(
+          this.rsupPrice,
+          pairTVLs
+        );
+        for (const e of emissionsData) {
+          emissionsAPYMap.set(e.pairAddress, e);
+        }
+      } catch (error) {
+        // RPC not available
+        console.log('Note: RPC not available, RSUP emissions will be 0');
+      }
+    }
+
+    for (const [, pairConfig] of Object.entries(PAIRS)) {
+      const pairAddress = pairConfig.address.toLowerCase();
+
+      // Get sync state
+      const syncState = this.db.getSyncState(pairAddress);
+
+      // Get current APY from DefiLlama (includes base + reward + TVL)
+      const currentAPY = await this.defiLlama.getCurrentAPY(pairAddress);
+
+      // Calculate average borrow APY from last 30 days
+      const borrowResult = this.calculateAverageBorrowAPY(pairAddress, startTime, endTime);
+
+      const latestSupplyAPY = currentAPY?.apyBase ?? 0;
+      const latestBorrowAPY = borrowResult.avgAPY;
+      const spreadAPY = latestSupplyAPY - latestBorrowAPY;
+      const crvRewardAPY = currentAPY?.apyReward ?? 0;
+      const tvlUsd = currentAPY?.tvlUsd ?? 0;
+
+      // Get RSUP emissions APY from pre-calculated map
+      const pairEmissions = emissionsAPYMap.get(pairAddress);
+      const rsupEmissionsAPY = pairEmissions?.emissionsAPY ?? 0;
+
+      const leveragedSpreadAPY = spreadAPY * DEFAULT_MAX_LEVERAGE;
+      const totalRewardsAPY = crvRewardAPY + rsupEmissionsAPY;
+      const realAPY = leveragedSpreadAPY + totalRewardsAPY;
+
+      summaries.push({
+        address: pairConfig.address,
+        name: pairConfig.name,
+        latestSupplyAPY,
+        latestBorrowAPY,
+        spreadAPY,
+        crvRewardAPY,
+        rsupEmissionsAPY,
+        totalRewardsAPY,
+        redemptionLossRate: 0,
+        leveragedSpreadAPY,
+        realAPY,
+        tvlUsd,
+        totalRedemptions: this.db.getTotalRedemptions(pairAddress),
+        lastSyncBlock: syncState?.last_block ?? null,
+      });
+    }
+
+    return summaries;
+  }
+
+  /**
+   * Format result as a human-readable string
+   */
+  static formatResult(result: RealReturnResult): string {
+    const lines = [
+      `\n=== ${result.pairName} (${result.pair}) ===`,
+      `Period: ${result.period.start.toISOString().split('T')[0]} to ${result.period.end.toISOString().split('T')[0]}`,
+      '',
+      'Base Rates:',
+      `  Supply APY (Curve Lend):    ${result.supplyAPY.toFixed(2)}%`,
+      `  Borrow APY (Resupply):      ${result.borrowAPY.toFixed(2)}%`,
+      `  Spread APY:                 ${result.spreadAPY.toFixed(2)}%`,
+      '',
+      'Rewards:',
+      `  CRV Reward APY:             ${result.crvRewardAPY.toFixed(2)}%`,
+      `  RSUP Emissions APY:         ${result.rsupEmissionsAPY.toFixed(2)}%`,
+      `  Total Rewards APY:          ${result.totalRewardsAPY.toFixed(2)}%`,
+      '',
+      `Leverage: ${result.maxLeverage}x`,
+      `  Leveraged Spread APY:       ${result.leveragedSpreadAPY.toFixed(2)}%`,
+      '',
+      `  Redemption Loss Rate:       ${result.redemptionLossRate.toFixed(4)}%`,
+      '',
+      `  === TOTAL REAL APY:         ${result.realAPY.toFixed(2)}% ===`,
+      '',
+      'Data Points:',
+      `  Interest rate snapshots:    ${result.dataPoints.interestRateSnapshots}`,
+      `  Redemption events:          ${result.dataPoints.redemptionEvents}`,
+      `  Underlying rate snapshots:  ${result.dataPoints.underlyingRateSnapshots}`,
+    ];
+
+    return lines.join('\n');
+  }
+
+  /**
+   * Format summary table
+   */
+  static formatSummaryTable(summaries: PairSummary[]): string {
+    const header = [
+      'Pair'.padEnd(18),
+      'Supply'.padStart(7),
+      'Borrow'.padStart(7),
+      'Spread'.padStart(7),
+      'CRV'.padStart(6),
+      'RSUP'.padStart(6),
+      'Lev10x'.padStart(8),
+      'Total'.padStart(8),
+      'TVL'.padStart(8),
+    ].join(' | ');
+
+    const separator = '-'.repeat(header.length);
+
+    const rows = summaries.map(s => [
+      s.name.padEnd(18),
+      `${s.latestSupplyAPY.toFixed(2)}%`.padStart(7),
+      `${s.latestBorrowAPY.toFixed(2)}%`.padStart(7),
+      `${s.spreadAPY.toFixed(2)}%`.padStart(7),
+      `${s.crvRewardAPY.toFixed(1)}%`.padStart(6),
+      `${s.rsupEmissionsAPY.toFixed(1)}%`.padStart(6),
+      `${s.leveragedSpreadAPY.toFixed(1)}%`.padStart(8),
+      `${s.realAPY.toFixed(1)}%`.padStart(8),
+      `$${(s.tvlUsd / 1e6).toFixed(1)}M`.padStart(8),
+    ].join(' | '));
+
+    return [
+      '',
+      'Resupply Pairs Summary (Current Rates)',
+      `RSUP Price: $${DEFAULT_RSUP_PRICE} (update with --rsup-price flag)`,
+      separator,
+      header,
+      separator,
+      ...rows,
+      separator,
+      '',
+      'Legend: Supply/Borrow/Spread = base rates, CRV = Curve rewards, RSUP = Resupply emissions',
+      'Lev10x = Spread × 10, Total = Lev10x + CRV + RSUP',
+      '',
+    ].join('\n');
+  }
+}

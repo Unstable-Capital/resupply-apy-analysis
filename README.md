@@ -1,0 +1,338 @@
+# Resupply Looping Real Return Analysis
+
+A TypeScript framework for calculating the real return from looping strategies in the Resupply protocol. This tool accounts for supply rates, borrow rates, reward emissions, and redemption losses to provide accurate APY estimates.
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Methodology](#methodology)
+  - [Real APY Formula](#real-apy-formula)
+  - [Component Breakdown](#component-breakdown)
+- [Data Sources](#data-sources)
+- [Installation](#installation)
+- [CLI Usage](#cli-usage)
+- [Environment Variables](#environment-variables)
+
+## Overview
+
+Resupply is a lending protocol built on top of Curve Lend. The "looping" strategy involves:
+
+1. Supply crvUSD to a Curve Lend pool
+2. Use the supplied asset as collateral in Resupply
+3. Borrow reUSD against the collateral
+4. Swap reUSD back to crvUSD
+5. Repeat (loop) to amplify exposure
+
+This tool calculates the **real APY** of this strategy by analyzing on-chain data and accounting for all sources of yield and loss.
+
+## Methodology
+
+### Real APY Formula
+
+```
+Real APY = Leveraged Spread APY + Total Rewards APY - Redemption Loss Rate
+```
+
+Where:
+- **Leveraged Spread APY** = (Supply APY - Borrow APY) × Leverage
+- **Total Rewards APY** = CRV Rewards APY + RSUP Emissions APY
+- **Redemption Loss Rate** = Annualized loss from protocol redemptions
+
+### Component Breakdown
+
+#### 1. Supply APY (Base Rate)
+
+The base lending rate earned from the underlying Curve Lend pool.
+
+| Property | Description |
+|----------|-------------|
+| Source | DefiLlama `/yields/chart/{pool}` API |
+| Variable | `apyBase` |
+| Frequency | Daily snapshots |
+| Unit | Percentage (%) |
+
+#### 2. Borrow APY
+
+The interest rate paid to borrow reUSD from Resupply pairs.
+
+| Property | Description |
+|----------|-------------|
+| Source | On-chain `AddInterest` events |
+| Variable | `rate` (rate per second, 1e18 precision) |
+| Frequency | Per-block (when interest accrues) |
+| Calculation | `APY = ratePerSec × SECONDS_PER_YEAR × 100` |
+
+#### 3. Spread APY
+
+The net interest rate difference before leverage.
+
+```
+Spread APY = Supply APY - Borrow APY
+```
+
+A positive spread means you earn more from lending than you pay to borrow.
+
+#### 4. Leveraged Spread APY
+
+The spread amplified by leverage. Default max leverage is 10x.
+
+```
+Leveraged Spread APY = Spread APY × 10
+```
+
+#### 5. CRV Rewards APY
+
+CRV token rewards distributed by Curve to liquidity providers.
+
+| Property | Description |
+|----------|-------------|
+| Source | DefiLlama `/yields/chart/{pool}` API |
+| Variable | `apyReward` |
+| Frequency | Daily snapshots |
+| Unit | Percentage (%) |
+
+#### 6. RSUP Emissions APY
+
+RSUP token emissions distributed to Resupply borrowers.
+
+| Property | Description |
+|----------|-------------|
+| Source | EmissionsController contract (RPC) |
+| Variables | `emissionsRate`, receiver weights, pair fee shares |
+| Frequency | Updated per epoch (~7 days) |
+| Calculation | See [RSUP Emissions Calculation](#rsup-emissions-calculation) |
+
+##### RSUP Emissions Calculation
+
+1. **Global emissions rate**: Percentage of RSUP supply emitted annually
+2. **Receiver distribution**: Emissions split among receivers (Debt, Insurance, Incentives, Retention)
+3. **Debt receiver share**: ~18.75% of emissions go to borrowers (pairs)
+4. **Fee-based distribution**: Each pair receives RSUP proportional to fees generated
+5. **APY conversion**: `(annual_RSUP × RSUP_price) / pair_TVL × 100`
+
+#### 7. Redemption Loss Rate
+
+Loss incurred when positions are redeemed by the protocol.
+
+| Property | Description |
+|----------|-------------|
+| Source | On-chain `Redeemed` events |
+| Variables | `protocol_fee`, total borrow at event time |
+| Frequency | Per redemption event |
+| Calculation | Sum of `(protocol_fee / total_borrow)` annualized |
+
+When a redemption occurs, affected borrowers pay a protocol fee (0.2-0.5% depending on date). This is calculated as a percentage of total borrows and annualized.
+
+## Data Sources
+
+### 1. Snowflake (Flipside)
+
+Primary source for historical on-chain events.
+
+| Event | Description | Key Fields |
+|-------|-------------|------------|
+| `AddInterest` | Interest accrual | `interestEarned`, `rate` |
+| `Redeemed` | Redemption events | `amount`, `collateralFreed`, `protocolFee`, `debtReduction` |
+| `Borrow` | New borrows | `borrowAmount`, `sharesAdded` |
+| `Repay` | Loan repayments | `amountToRepay`, `shares` |
+| `EmissionsRateUpdated` | Emission rate changes | `oldRate`, `newRate` |
+| `EmissionsAllocated` | RSUP distributions | `receiver`, `amount` |
+| `ReceiverWeightsSet` | Weight changes | `receivers[]`, `weights[]` |
+| `Transfer` (RSUP) | Token mints | `from`, `to`, `value` |
+
+### 2. DefiLlama API
+
+Source for underlying pool rates and TVL.
+
+| Endpoint | Data | Frequency |
+|----------|------|-----------|
+| `/pools` | Pool discovery and current rates | Real-time |
+| `/yields/chart/{pool}` | Historical APY and TVL | Daily |
+
+Response fields:
+- `apyBase`: Base lending APY (%)
+- `apyReward`: CRV reward APY (%)
+- `tvlUsd`: Total value locked (USD)
+- `apy`: Combined APY (%)
+
+### 3. Ethereum RPC
+
+Direct contract calls for current state.
+
+| Contract | Methods |
+|----------|---------|
+| EmissionsController | `emissionsRate()`, `idToReceiver()`, `getEpoch()` |
+| RSUP Token | `totalSupply()` |
+| Receivers | `name()` |
+
+### 4. Etherscan API (Alternative)
+
+Backup source for event logs when Snowflake is unavailable.
+
+## Installation
+
+```bash
+# Clone the repository
+git clone <repo-url>
+cd resupply-analysis
+
+# Install dependencies
+npm install
+
+# Copy environment template
+cp .env.example .env
+
+# Edit .env with your credentials
+```
+
+## CLI Usage
+
+### Sync Commands
+
+#### Sync pair events from Snowflake
+
+```bash
+# Incremental sync (from last synced block)
+npx ts-node src/index.ts sync
+
+# Full sync (from beginning)
+npx ts-node src/index.ts sync --full
+```
+
+#### Sync underlying pool rates from DefiLlama
+
+```bash
+npx ts-node src/index.ts sync-rates
+```
+
+#### Sync emissions data via RPC
+
+```bash
+# Using direct RPC (recommended)
+npx ts-node src/index.ts sync-emissions --source rpc
+
+# Using Etherscan API
+npx ts-node src/index.ts sync-emissions --source etherscan
+```
+
+### Analysis Commands
+
+#### View all pairs summary
+
+```bash
+# Default RSUP price ($0.10)
+npx ts-node src/index.ts summary
+
+# Custom RSUP price
+npx ts-node src/index.ts summary --rsup-price 0.15
+```
+
+Output:
+```
+Pair               | Supply | Borrow | Spread |   CRV |  RSUP |  Lev10x |   Total |      TVL
+------------------------------------------------------------------------------------------
+sDOLA/crvUSD       |  8.50% |  6.20% |  2.30% |  2.1% |  1.0% |   23.0% |   26.1% |   $1.8M
+sfrxUSD/crvUSD     |  5.20% |  4.10% |  1.10% |  1.5% |  1.1% |   11.0% |   13.6% |   $0.4M
+...
+```
+
+#### Analyze specific pair
+
+```bash
+npx ts-node src/index.ts analyze \
+  --pair 0x27AB448a75d548ECfF73f8b4F36fCc9496768797 \
+  --from 2025-01-01 \
+  --to 2025-01-31
+```
+
+#### View current emissions state
+
+```bash
+npx ts-node src/index.ts emissions --rsup-price 0.10
+```
+
+Output:
+```
+=== RSUP Emissions Summary ===
+Current Rate: 18.31% annual
+Epoch: 42 (7 days each)
+RSUP Supply: 13,500,000 RSUP
+Annual Emissions: 2,472,000 RSUP
+Weekly Emissions: 47,538 RSUP
+
+=== Receivers ===
+  Debt Receiver              18.75% ~    8,913 RSUP/week
+  Insurance Receiver         25.00% ~   11,885 RSUP/week
+  reUSD Incentives Receiver  50.00% ~   23,769 RSUP/week
+  RetentionReceiver           6.25% ~    2,971 RSUP/week
+```
+
+### Utility Commands
+
+#### List tracked pairs
+
+```bash
+npx ts-node src/index.ts pairs
+```
+
+#### View sync status
+
+```bash
+npx ts-node src/index.ts status
+```
+
+## Environment Variables
+
+Create a `.env` file with the following:
+
+```bash
+# Required for Snowflake sync
+SNOWFLAKE_ACCOUNT=your_account
+SNOWFLAKE_USERNAME=your_username
+SNOWFLAKE_PASSWORD=your_password
+SNOWFLAKE_DATABASE=flipside_database
+
+# Required for RPC-based emissions
+ETH_RPC_URL=https://eth-mainnet.g.alchemy.com/v2/your-api-key
+
+# Optional: Etherscan API (alternative to Snowflake)
+ETHERSCAN_API_KEY=your_api_key
+
+# Optional: Database path (default: ./data/resupply.db)
+DATABASE_PATH=./data/resupply.db
+
+# Optional: Proxy settings (if behind firewall)
+http_proxy=http://proxy:port
+https_proxy=http://proxy:port
+```
+
+## Tracked Pairs
+
+| Name | Address | Collateral |
+|------|---------|------------|
+| sfrxUSD/crvUSD | 0xC5184cccf85b81EDdc661330acb3E41bd89F34A1 | sfrxUSD |
+| sDOLA/crvUSD | 0x27AB448a75d548ECfF73f8b4F36fCc9496768797 | sDOLA |
+| sUSDe/crvUSD | 0x39Ea8e7f44E9303A7441b1E1a4F5731F1028505C | sUSDe |
+| USDe/crvUSD | 0x3b037329Ff77B5863e6a3c844AD2a7506ABe5706 | USDe |
+| WBTC/crvUSD | 0x2d8ecd48b58e53972dBC54d8d0414002B41Abc9D | WBTC |
+| WETH/crvUSD | 0xCF1deb0570c2f7dEe8C07A7e5FA2bd4b2B96520D | WETH |
+| wstETH/crvUSD | 0x4A7c64932d1ef0b4a2d430ea10184e3B87095E33 | wstETH |
+
+## Database Schema
+
+The tool uses SQLite to store synced data. Key tables:
+
+| Table | Description |
+|-------|-------------|
+| `interest_rates` | Per-block interest rate snapshots |
+| `redemptions` | Redemption events with fees |
+| `underlying_rates` | DefiLlama pool rates (daily) |
+| `borrow_events` | Borrow and repay events |
+| `emission_rates` | RSUP emission rate history |
+| `receiver_weights` | Historical receiver weight changes |
+| `rsup_supply` | RSUP mint events and cumulative supply |
+| `sync_state` | Last synced block per contract |
+
+## License
+
+MIT

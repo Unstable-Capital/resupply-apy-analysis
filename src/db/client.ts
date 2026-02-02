@@ -1,0 +1,1129 @@
+import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
+import * as fs from 'fs';
+import * as path from 'path';
+import { SCHEMA_SQL } from './schema';
+import {
+  InterestRateRow,
+  RedemptionRow,
+  UnderlyingRateRow,
+  SyncStateRow,
+  AddInterestEvent,
+  RedeemedEvent,
+  EmissionsRateUpdatedEvent,
+  EmissionsAllocatedEvent,
+  RSUPTransferEvent,
+  ReceiverWeightsSetEvent,
+  EmissionRateRow,
+  EmissionsAllocatedRow,
+  RSUPSupplyRow,
+  ReceiverWeightRow,
+  BorrowEvent,
+  RepayEvent,
+  BorrowEventRow,
+} from '../types';
+
+export class DatabaseClient {
+  private db: SqlJsDatabase | null = null;
+  private dbPath: string;
+  private initPromise: Promise<void> | null = null;
+
+  constructor(dbPath: string = './data/resupply.db') {
+    this.dbPath = dbPath;
+    // Ensure directory exists
+    const dir = path.dirname(dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  }
+
+  private async ensureInitialized(): Promise<SqlJsDatabase> {
+    if (this.db) return this.db;
+
+    if (!this.initPromise) {
+      this.initPromise = this.initialize();
+    }
+    await this.initPromise;
+    return this.db!;
+  }
+
+  private async initialize(): Promise<void> {
+    const SQL = await initSqlJs();
+
+    // Load existing database if it exists
+    if (fs.existsSync(this.dbPath)) {
+      const buffer = fs.readFileSync(this.dbPath);
+      this.db = new SQL.Database(buffer);
+    } else {
+      this.db = new SQL.Database();
+    }
+
+    // Initialize schema
+    this.db.run(SCHEMA_SQL);
+    this.save();
+  }
+
+  private save(): void {
+    if (this.db) {
+      const data = this.db.export();
+      const buffer = Buffer.from(data);
+      fs.writeFileSync(this.dbPath, buffer);
+    }
+  }
+
+  close(): void {
+    if (this.db) {
+      this.save();
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  // Synchronous methods that require initialization first
+  private getDb(): SqlJsDatabase {
+    if (!this.db) {
+      throw new Error('Database not initialized. Call ensureInitialized() first.');
+    }
+    return this.db;
+  }
+
+  async init(): Promise<void> {
+    await this.ensureInitialized();
+  }
+
+  // Interest rate methods
+  insertInterestRate(event: AddInterestEvent): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO interest_rates
+      (pair_address, block_number, timestamp, rate_per_sec, interest_earned)
+      VALUES (?, ?, ?, ?, ?)`,
+      [
+        event.pairAddress.toLowerCase(),
+        event.blockNumber,
+        event.timestamp,
+        event.rate.toString(),
+        event.interestEarned.toString(),
+      ]
+    );
+    this.save();
+  }
+
+  insertInterestRates(events: AddInterestEvent[]): void {
+    const db = this.getDb();
+    for (const event of events) {
+      db.run(
+        `INSERT OR REPLACE INTO interest_rates
+        (pair_address, block_number, timestamp, rate_per_sec, interest_earned)
+        VALUES (?, ?, ?, ?, ?)`,
+        [
+          event.pairAddress.toLowerCase(),
+          event.blockNumber,
+          event.timestamp,
+          event.rate.toString(),
+          event.interestEarned.toString(),
+        ]
+      );
+    }
+    this.save();
+  }
+
+  getInterestRates(
+    pairAddress: string,
+    startTime?: number,
+    endTime?: number
+  ): InterestRateRow[] {
+    const db = this.getDb();
+    let sql = `SELECT * FROM interest_rates WHERE pair_address = ?`;
+    const params: (string | number)[] = [pairAddress.toLowerCase()];
+
+    if (startTime !== undefined) {
+      sql += ` AND timestamp >= ?`;
+      params.push(startTime);
+    }
+    if (endTime !== undefined) {
+      sql += ` AND timestamp <= ?`;
+      params.push(endTime);
+    }
+    sql += ` ORDER BY timestamp ASC`;
+
+    const stmt = db.prepare(sql);
+    stmt.bind(params);
+
+    const results: InterestRateRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as InterestRateRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  // Redemption methods
+  insertRedemption(event: RedeemedEvent): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO redemptions
+      (pair_address, block_number, timestamp, tx_hash, caller, amount, collateral_freed, protocol_fee, debt_reduction)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        event.pairAddress.toLowerCase(),
+        event.blockNumber,
+        event.timestamp,
+        event.txHash,
+        event.caller.toLowerCase(),
+        event.amount.toString(),
+        event.collateralFreed.toString(),
+        event.protocolFee.toString(),
+        event.debtReduction.toString(),
+      ]
+    );
+    this.save();
+  }
+
+  insertRedemptions(events: RedeemedEvent[]): void {
+    const db = this.getDb();
+    for (const event of events) {
+      db.run(
+        `INSERT OR REPLACE INTO redemptions
+        (pair_address, block_number, timestamp, tx_hash, caller, amount, collateral_freed, protocol_fee, debt_reduction)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          event.pairAddress.toLowerCase(),
+          event.blockNumber,
+          event.timestamp,
+          event.txHash,
+          event.caller.toLowerCase(),
+          event.amount.toString(),
+          event.collateralFreed.toString(),
+          event.protocolFee.toString(),
+          event.debtReduction.toString(),
+        ]
+      );
+    }
+    this.save();
+  }
+
+  getRedemptions(
+    pairAddress: string,
+    startTime?: number,
+    endTime?: number
+  ): RedemptionRow[] {
+    const db = this.getDb();
+    let sql = `SELECT * FROM redemptions WHERE pair_address = ?`;
+    const params: (string | number)[] = [pairAddress.toLowerCase()];
+
+    if (startTime !== undefined) {
+      sql += ` AND timestamp >= ?`;
+      params.push(startTime);
+    }
+    if (endTime !== undefined) {
+      sql += ` AND timestamp <= ?`;
+      params.push(endTime);
+    }
+    sql += ` ORDER BY timestamp ASC`;
+
+    const stmt = db.prepare(sql);
+    stmt.bind(params);
+
+    const results: RedemptionRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as RedemptionRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  getTotalRedemptions(pairAddress: string): number {
+    const db = this.getDb();
+    const stmt = db.prepare(`SELECT COUNT(*) as count FROM redemptions WHERE pair_address = ?`);
+    stmt.bind([pairAddress.toLowerCase()]);
+    stmt.step();
+    const result = stmt.getAsObject() as { count: number };
+    stmt.free();
+    return result.count;
+  }
+
+  // Underlying rates methods
+  insertUnderlyingRate(
+    poolId: string,
+    timestamp: number,
+    apyBase: number,
+    apyReward: number | null,
+    tvlUsd: number | null
+  ): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO underlying_rates
+      (pool_id, timestamp, apy_base, apy_reward, tvl_usd)
+      VALUES (?, ?, ?, ?, ?)`,
+      [poolId, timestamp, apyBase, apyReward, tvlUsd]
+    );
+    this.save();
+  }
+
+  insertUnderlyingRates(
+    rates: Array<{
+      poolId: string;
+      timestamp: number;
+      apyBase: number;
+      apyReward: number | null;
+      tvlUsd: number | null;
+    }>
+  ): void {
+    const db = this.getDb();
+    for (const item of rates) {
+      db.run(
+        `INSERT OR REPLACE INTO underlying_rates
+        (pool_id, timestamp, apy_base, apy_reward, tvl_usd)
+        VALUES (?, ?, ?, ?, ?)`,
+        [item.poolId, item.timestamp, item.apyBase, item.apyReward, item.tvlUsd]
+      );
+    }
+    this.save();
+  }
+
+  getUnderlyingRates(
+    poolId: string,
+    startTime?: number,
+    endTime?: number
+  ): UnderlyingRateRow[] {
+    const db = this.getDb();
+    let sql = `SELECT * FROM underlying_rates WHERE pool_id = ?`;
+    const params: (string | number)[] = [poolId];
+
+    if (startTime !== undefined) {
+      sql += ` AND timestamp >= ?`;
+      params.push(startTime);
+    }
+    if (endTime !== undefined) {
+      sql += ` AND timestamp <= ?`;
+      params.push(endTime);
+    }
+    sql += ` ORDER BY timestamp ASC`;
+
+    const stmt = db.prepare(sql);
+    stmt.bind(params);
+
+    const results: UnderlyingRateRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as UnderlyingRateRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  getLatestUnderlyingRate(poolId: string): UnderlyingRateRow | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT * FROM underlying_rates
+      WHERE pool_id = ?
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `);
+    stmt.bind([poolId]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as UnderlyingRateRow;
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  // Sync state methods
+  getSyncState(pairAddress: string): SyncStateRow | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`SELECT * FROM sync_state WHERE pair_address = ?`);
+    stmt.bind([pairAddress.toLowerCase()]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as SyncStateRow;
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  updateSyncState(pairAddress: string, lastBlock: number, lastTimestamp?: number): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO sync_state (pair_address, last_block, last_timestamp)
+      VALUES (?, ?, ?)`,
+      [pairAddress.toLowerCase(), lastBlock, lastTimestamp ?? null]
+    );
+    this.save();
+  }
+
+  getAllSyncStates(): SyncStateRow[] {
+    const db = this.getDb();
+    const stmt = db.prepare(`SELECT * FROM sync_state`);
+    const results: SyncStateRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as SyncStateRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  // Pool mapping methods
+  setPoolMapping(pairAddress: string, poolId: string, symbol?: string, project?: string): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO pool_mapping
+      (pair_address, defillama_pool_id, pool_symbol, pool_project)
+      VALUES (?, ?, ?, ?)`,
+      [pairAddress.toLowerCase(), poolId, symbol ?? null, project ?? null]
+    );
+    this.save();
+  }
+
+  getPoolMapping(pairAddress: string): { defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null } | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT defillama_pool_id, pool_symbol, pool_project
+      FROM pool_mapping
+      WHERE pair_address = ?
+    `);
+    stmt.bind([pairAddress.toLowerCase()]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as { defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null };
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  getAllPoolMappings(): Array<{ pair_address: string; defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null }> {
+    const db = this.getDb();
+    const stmt = db.prepare(`SELECT * FROM pool_mapping`);
+    const results: Array<{
+      pair_address: string;
+      defillama_pool_id: string;
+      pool_symbol: string | null;
+      pool_project: string | null;
+    }> = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as {
+        pair_address: string;
+        defillama_pool_id: string;
+        pool_symbol: string | null;
+        pool_project: string | null;
+      };
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  // Utility methods
+  getLatestInterestRate(pairAddress: string): InterestRateRow | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT * FROM interest_rates
+      WHERE pair_address = ?
+      ORDER BY block_number DESC
+      LIMIT 1
+    `);
+    stmt.bind([pairAddress.toLowerCase()]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as InterestRateRow;
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  getAverageRate(
+    pairAddress: string,
+    startTime: number,
+    endTime: number
+  ): { avgRate: number; count: number } {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT AVG(CAST(rate_per_sec AS REAL)) as avg_rate, COUNT(*) as count
+      FROM interest_rates
+      WHERE pair_address = ? AND timestamp >= ? AND timestamp <= ?
+    `);
+    stmt.bind([pairAddress.toLowerCase(), startTime, endTime]);
+    stmt.step();
+    const result = stmt.getAsObject() as { avg_rate: number | null; count: number };
+    stmt.free();
+
+    return {
+      avgRate: result.avg_rate ?? 0,
+      count: result.count,
+    };
+  }
+
+  // ===========================================================================
+  // EMISSION RATE METHODS
+  // ===========================================================================
+
+  insertEmissionRates(events: EmissionsRateUpdatedEvent[]): void {
+    const db = this.getDb();
+    for (const event of events) {
+      db.run(
+        `INSERT OR REPLACE INTO emission_rates
+        (block_number, timestamp, tx_hash, old_rate, new_rate)
+        VALUES (?, ?, ?, ?, ?)`,
+        [
+          event.blockNumber,
+          event.timestamp,
+          event.txHash,
+          event.oldRate.toString(),
+          event.newRate.toString(),
+        ]
+      );
+    }
+    this.save();
+  }
+
+  getEmissionRates(startTime?: number, endTime?: number): EmissionRateRow[] {
+    const db = this.getDb();
+    let sql = `SELECT * FROM emission_rates WHERE 1=1`;
+    const params: number[] = [];
+
+    if (startTime !== undefined) {
+      sql += ` AND timestamp >= ?`;
+      params.push(startTime);
+    }
+    if (endTime !== undefined) {
+      sql += ` AND timestamp <= ?`;
+      params.push(endTime);
+    }
+    sql += ` ORDER BY timestamp ASC`;
+
+    const stmt = db.prepare(sql);
+    if (params.length > 0) stmt.bind(params);
+
+    const results: EmissionRateRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as EmissionRateRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  getLatestEmissionRate(): EmissionRateRow | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT * FROM emission_rates
+      ORDER BY block_number DESC
+      LIMIT 1
+    `);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as EmissionRateRow;
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  // ===========================================================================
+  // EMISSIONS ALLOCATED METHODS
+  // ===========================================================================
+
+  insertEmissionsAllocated(events: EmissionsAllocatedEvent[]): void {
+    const db = this.getDb();
+    for (const event of events) {
+      db.run(
+        `INSERT OR REPLACE INTO emissions_allocated
+        (block_number, timestamp, tx_hash, receiver_address, amount)
+        VALUES (?, ?, ?, ?, ?)`,
+        [
+          event.blockNumber,
+          event.timestamp,
+          event.txHash,
+          event.receiver.toLowerCase(),
+          event.amount.toString(),
+        ]
+      );
+    }
+    this.save();
+  }
+
+  getEmissionsAllocated(
+    receiverAddress?: string,
+    startTime?: number,
+    endTime?: number
+  ): EmissionsAllocatedRow[] {
+    const db = this.getDb();
+    let sql = `SELECT * FROM emissions_allocated WHERE 1=1`;
+    const params: (string | number)[] = [];
+
+    if (receiverAddress) {
+      sql += ` AND receiver_address = ?`;
+      params.push(receiverAddress.toLowerCase());
+    }
+    if (startTime !== undefined) {
+      sql += ` AND timestamp >= ?`;
+      params.push(startTime);
+    }
+    if (endTime !== undefined) {
+      sql += ` AND timestamp <= ?`;
+      params.push(endTime);
+    }
+    sql += ` ORDER BY timestamp ASC`;
+
+    const stmt = db.prepare(sql);
+    if (params.length > 0) stmt.bind(params);
+
+    const results: EmissionsAllocatedRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as EmissionsAllocatedRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  // ===========================================================================
+  // RECEIVER WEIGHTS METHODS
+  // ===========================================================================
+
+  /**
+   * Insert receiver weight change events.
+   * Each ReceiverWeightsSet event sets all receiver weights at once.
+   */
+  insertReceiverWeights(events: ReceiverWeightsSetEvent[]): void {
+    const db = this.getDb();
+    for (const event of events) {
+      // Each event contains multiple receivers with their weights
+      for (let i = 0; i < event.receivers.length; i++) {
+        const receiver = event.receivers[i];
+        const weight = Number(event.weights[i]);
+
+        // Get receiver name from metadata if available
+        const metadata = this.getReceiverMetadata(receiver);
+        const receiverName = metadata?.receiver_name ?? null;
+
+        db.run(
+          `INSERT OR REPLACE INTO receiver_weights
+          (block_number, timestamp, tx_hash, receiver_address, receiver_name, weight)
+          VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            event.blockNumber,
+            event.timestamp,
+            event.txHash,
+            receiver.toLowerCase(),
+            receiverName,
+            weight,
+          ]
+        );
+      }
+    }
+    this.save();
+  }
+
+  /**
+   * Get receiver weights at a specific timestamp.
+   * Returns the most recent weight for each receiver as of that timestamp.
+   */
+  getReceiverWeightsAt(timestamp: number): Map<string, { weight: number; name: string | null }> {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT rw.receiver_address, rw.weight, rw.receiver_name
+      FROM receiver_weights rw
+      INNER JOIN (
+        SELECT receiver_address, MAX(timestamp) as max_ts
+        FROM receiver_weights
+        WHERE timestamp <= ?
+        GROUP BY receiver_address
+      ) latest ON rw.receiver_address = latest.receiver_address AND rw.timestamp = latest.max_ts
+    `);
+    stmt.bind([timestamp]);
+
+    const results = new Map<string, { weight: number; name: string | null }>();
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as {
+        receiver_address: string;
+        weight: number;
+        receiver_name: string | null;
+      };
+      results.set(row.receiver_address, {
+        weight: row.weight,
+        name: row.receiver_name,
+      });
+    }
+    stmt.free();
+    return results;
+  }
+
+  /**
+   * Get all receiver weight history for a specific receiver.
+   */
+  getReceiverWeightHistory(receiverAddress: string): ReceiverWeightRow[] {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT * FROM receiver_weights
+      WHERE receiver_address = ?
+      ORDER BY timestamp ASC
+    `);
+    stmt.bind([receiverAddress.toLowerCase()]);
+
+    const results: ReceiverWeightRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as ReceiverWeightRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  /**
+   * Get latest receiver weights (current state).
+   */
+  getLatestReceiverWeights(): Map<string, { weight: number; name: string | null }> {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT rw.receiver_address, rw.weight, rw.receiver_name
+      FROM receiver_weights rw
+      INNER JOIN (
+        SELECT receiver_address, MAX(timestamp) as max_ts
+        FROM receiver_weights
+        GROUP BY receiver_address
+      ) latest ON rw.receiver_address = latest.receiver_address AND rw.timestamp = latest.max_ts
+    `);
+
+    const results = new Map<string, { weight: number; name: string | null }>();
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as {
+        receiver_address: string;
+        weight: number;
+        receiver_name: string | null;
+      };
+      results.set(row.receiver_address, {
+        weight: row.weight,
+        name: row.receiver_name,
+      });
+    }
+    stmt.free();
+    return results;
+  }
+
+  /**
+   * Get all receiver weight events in a time range.
+   */
+  getReceiverWeightEvents(startTime?: number, endTime?: number): ReceiverWeightRow[] {
+    const db = this.getDb();
+    let sql = `SELECT * FROM receiver_weights WHERE 1=1`;
+    const params: number[] = [];
+
+    if (startTime !== undefined) {
+      sql += ` AND timestamp >= ?`;
+      params.push(startTime);
+    }
+    if (endTime !== undefined) {
+      sql += ` AND timestamp <= ?`;
+      params.push(endTime);
+    }
+    sql += ` ORDER BY timestamp ASC, receiver_address ASC`;
+
+    const stmt = db.prepare(sql);
+    if (params.length > 0) stmt.bind(params);
+
+    const results: ReceiverWeightRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as ReceiverWeightRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  // ===========================================================================
+  // RSUP SUPPLY METHODS
+  // ===========================================================================
+
+  insertRSUPMints(events: RSUPTransferEvent[]): void {
+    const db = this.getDb();
+
+    // Get current cumulative supply
+    let cumulativeSupply = BigInt(0);
+    const latestSupply = this.getLatestRSUPSupply();
+    if (latestSupply) {
+      cumulativeSupply = BigInt(latestSupply.cumulative_supply);
+    }
+
+    for (const event of events) {
+      cumulativeSupply += event.value;
+      db.run(
+        `INSERT OR REPLACE INTO rsup_supply
+        (block_number, timestamp, mint_amount, cumulative_supply)
+        VALUES (?, ?, ?, ?)`,
+        [
+          event.blockNumber,
+          event.timestamp,
+          event.value.toString(),
+          cumulativeSupply.toString(),
+        ]
+      );
+    }
+    this.save();
+  }
+
+  getLatestRSUPSupply(): RSUPSupplyRow | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT * FROM rsup_supply
+      ORDER BY block_number DESC
+      LIMIT 1
+    `);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as RSUPSupplyRow;
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  getRSUPSupplyAt(timestamp: number): RSUPSupplyRow | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT * FROM rsup_supply
+      WHERE timestamp <= ?
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `);
+    stmt.bind([timestamp]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as RSUPSupplyRow;
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  // ===========================================================================
+  // RSUP PRICE METHODS
+  // ===========================================================================
+
+  insertRSUPPrice(timestamp: number, priceUsd: number, source: string): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO rsup_prices
+      (timestamp, price_usd, source)
+      VALUES (?, ?, ?)`,
+      [timestamp, priceUsd, source]
+    );
+    this.save();
+  }
+
+  getLatestRSUPPrice(): { timestamp: number; price_usd: number; source: string } | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT * FROM rsup_prices
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as { timestamp: number; price_usd: number; source: string };
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  getRSUPPriceAt(timestamp: number): { price_usd: number } | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT price_usd FROM rsup_prices
+      WHERE timestamp <= ?
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `);
+    stmt.bind([timestamp]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as { price_usd: number };
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  // ===========================================================================
+  // RECEIVER METADATA METHODS
+  // ===========================================================================
+
+  insertReceiverMetadata(
+    receiverAddress: string,
+    name: string,
+    type: string,
+    description?: string
+  ): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO receiver_metadata
+      (receiver_address, receiver_name, receiver_type, description)
+      VALUES (?, ?, ?, ?)`,
+      [receiverAddress.toLowerCase(), name, type, description ?? null]
+    );
+    this.save();
+  }
+
+  getReceiverMetadata(receiverAddress: string): {
+    receiver_name: string;
+    receiver_type: string;
+    description: string | null;
+  } | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT receiver_name, receiver_type, description
+      FROM receiver_metadata
+      WHERE receiver_address = ?
+    `);
+    stmt.bind([receiverAddress.toLowerCase()]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as {
+        receiver_name: string;
+        receiver_type: string;
+        description: string | null;
+      };
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  getAllReceiverMetadata(): Array<{
+    receiver_address: string;
+    receiver_name: string;
+    receiver_type: string;
+    description: string | null;
+  }> {
+    const db = this.getDb();
+    const stmt = db.prepare(`SELECT * FROM receiver_metadata`);
+    const results: Array<{
+      receiver_address: string;
+      receiver_name: string;
+      receiver_type: string;
+      description: string | null;
+    }> = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as {
+        receiver_address: string;
+        receiver_name: string;
+        receiver_type: string;
+        description: string | null;
+      };
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  /**
+   * Get total interest earned per pair in a time period
+   * Used for calculating fee-based emissions distribution
+   */
+  getTotalInterestByPair(startTime?: number, endTime?: number): Map<string, bigint> {
+    const db = this.getDb();
+    let sql = `
+      SELECT pair_address, interest_earned
+      FROM interest_rates
+      WHERE 1=1
+    `;
+    const params: number[] = [];
+
+    if (startTime !== undefined) {
+      sql += ` AND timestamp >= ?`;
+      params.push(startTime);
+    }
+    if (endTime !== undefined) {
+      sql += ` AND timestamp <= ?`;
+      params.push(endTime);
+    }
+
+    const stmt = db.prepare(sql);
+    if (params.length > 0) stmt.bind(params);
+
+    // Sum in JavaScript to handle bigints properly
+    const results = new Map<string, bigint>();
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as { pair_address: string; interest_earned: string };
+      const current = results.get(row.pair_address) || BigInt(0);
+      results.set(row.pair_address, current + BigInt(row.interest_earned));
+    }
+    stmt.free();
+    return results;
+  }
+
+  // ===========================================================================
+  // PAIR TVL METHODS
+  // ===========================================================================
+
+  insertPairTVL(pairAddress: string, timestamp: number, tvlUsd: number, source: string): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO pair_tvl
+      (pair_address, timestamp, tvl_usd, source)
+      VALUES (?, ?, ?, ?)`,
+      [pairAddress.toLowerCase(), timestamp, tvlUsd, source]
+    );
+    this.save();
+  }
+
+  getPairTVLAt(pairAddress: string, timestamp: number): number | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT tvl_usd FROM pair_tvl
+      WHERE pair_address = ? AND timestamp <= ?
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `);
+    stmt.bind([pairAddress.toLowerCase(), timestamp]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as { tvl_usd: number };
+      stmt.free();
+      return row.tvl_usd;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  // ===========================================================================
+  // BORROW/REPAY EVENT METHODS
+  // ===========================================================================
+
+  insertBorrowEvents(events: BorrowEvent[]): void {
+    const db = this.getDb();
+    for (const event of events) {
+      db.run(
+        `INSERT OR REPLACE INTO borrow_events
+        (pair_address, block_number, timestamp, tx_hash, event_type, amount)
+        VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          event.pairAddress.toLowerCase(),
+          event.blockNumber,
+          event.timestamp,
+          event.txHash,
+          'borrow',
+          event.borrowAmount.toString(),
+        ]
+      );
+    }
+    this.save();
+  }
+
+  insertRepayEvents(events: RepayEvent[]): void {
+    const db = this.getDb();
+    for (const event of events) {
+      db.run(
+        `INSERT OR REPLACE INTO borrow_events
+        (pair_address, block_number, timestamp, tx_hash, event_type, amount)
+        VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          event.pairAddress.toLowerCase(),
+          event.blockNumber,
+          event.timestamp,
+          event.txHash,
+          'repay',
+          event.amountToRepay.toString(),
+        ]
+      );
+    }
+    this.save();
+  }
+
+  getBorrowEvents(
+    pairAddress: string,
+    startTime?: number,
+    endTime?: number
+  ): BorrowEventRow[] {
+    const db = this.getDb();
+    let sql = `SELECT * FROM borrow_events WHERE pair_address = ?`;
+    const params: (string | number)[] = [pairAddress.toLowerCase()];
+
+    if (startTime !== undefined) {
+      sql += ` AND timestamp >= ?`;
+      params.push(startTime);
+    }
+    if (endTime !== undefined) {
+      sql += ` AND timestamp <= ?`;
+      params.push(endTime);
+    }
+    sql += ` ORDER BY timestamp ASC`;
+
+    const stmt = db.prepare(sql);
+    stmt.bind(params);
+
+    const results: BorrowEventRow[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as unknown as BorrowEventRow;
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  /**
+   * Calculate total borrow amount for a pair at a given timestamp.
+   * totalBorrow = Σ borrows - Σ repays - Σ debtReductions + Σ interestEarned
+   */
+  getTotalBorrowAt(pairAddress: string, timestamp: number): bigint {
+    const db = this.getDb();
+    const addr = pairAddress.toLowerCase();
+
+    // Sum all borrows before timestamp
+    const borrowStmt = db.prepare(`
+      SELECT COALESCE(SUM(CAST(amount AS INTEGER)), 0) as total
+      FROM borrow_events
+      WHERE pair_address = ? AND event_type = 'borrow' AND timestamp <= ?
+    `);
+    borrowStmt.bind([addr, timestamp]);
+    borrowStmt.step();
+    const totalBorrows = BigInt((borrowStmt.getAsObject() as { total: number }).total);
+    borrowStmt.free();
+
+    // Sum all repays before timestamp
+    const repayStmt = db.prepare(`
+      SELECT COALESCE(SUM(CAST(amount AS INTEGER)), 0) as total
+      FROM borrow_events
+      WHERE pair_address = ? AND event_type = 'repay' AND timestamp <= ?
+    `);
+    repayStmt.bind([addr, timestamp]);
+    repayStmt.step();
+    const totalRepays = BigInt((repayStmt.getAsObject() as { total: number }).total);
+    repayStmt.free();
+
+    // Sum all debt reductions from redemptions before timestamp
+    const redemptionStmt = db.prepare(`
+      SELECT COALESCE(SUM(CAST(debt_reduction AS INTEGER)), 0) as total
+      FROM redemptions
+      WHERE pair_address = ? AND timestamp <= ?
+    `);
+    redemptionStmt.bind([addr, timestamp]);
+    redemptionStmt.step();
+    const totalDebtReductions = BigInt((redemptionStmt.getAsObject() as { total: number }).total);
+    redemptionStmt.free();
+
+    // Sum all interest earned before timestamp
+    const interestStmt = db.prepare(`
+      SELECT COALESCE(SUM(CAST(interest_earned AS INTEGER)), 0) as total
+      FROM interest_rates
+      WHERE pair_address = ? AND timestamp <= ?
+    `);
+    interestStmt.bind([addr, timestamp]);
+    interestStmt.step();
+    const totalInterest = BigInt((interestStmt.getAsObject() as { total: number }).total);
+    interestStmt.free();
+
+    // totalBorrow = borrows - repays - debtReductions + interest
+    const totalBorrow = totalBorrows - totalRepays - totalDebtReductions + totalInterest;
+
+    // Ensure non-negative
+    return totalBorrow > 0n ? totalBorrow : 0n;
+  }
+}
