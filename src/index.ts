@@ -11,6 +11,7 @@ import { createSnowflakeFetcherFromEnv } from './fetchers/snowflake';
 import { DefiLlamaFetcher } from './fetchers/defillama';
 import { createEtherscanFetcherFromEnv } from './fetchers/etherscan';
 import { createRPCEmissionsFetcherFromEnv, RPCEmissionsFetcher } from './fetchers/rpc-emissions';
+import { RSUPPriceFetcher } from './fetchers/rsup-price';
 import { RealReturnAnalyzer } from './analysis/real-return';
 import { PAIRS, PROTOCOL_CONTRACTS } from './config/contracts';
 
@@ -99,8 +100,40 @@ program
       console.log('\nRate sync complete:');
       console.log(`  Pools mapped: ${result.poolsMapped}`);
       console.log(`  Rate snapshots: ${result.ratesInserted}`);
+
+      // Also sync RSUP price history
+      const priceFetcher = new RSUPPriceFetcher(db);
+      const priceResult = await priceFetcher.syncPrices();
+      console.log(`  RSUP prices: ${priceResult.pricesInserted}`);
     } catch (error) {
       console.error('Rate sync failed:', error);
+      process.exit(1);
+    } finally {
+      db.close();
+    }
+  });
+
+// Sync RSUP price history from DefiLlama
+program
+  .command('sync-prices')
+  .description('Sync RSUP token price history from DefiLlama')
+  .action(async () => {
+    const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
+    const db = new DatabaseClient(dbPath);
+
+    try {
+      await db.init();
+      const fetcher = new RSUPPriceFetcher(db);
+      const result = await fetcher.syncPrices();
+
+      console.log(`\nPrice sync complete: ${result.pricesInserted} prices stored`);
+
+      const latest = db.getLatestRSUPPrice();
+      if (latest) {
+        console.log(`  Latest: $${latest.price_usd.toFixed(4)} (${new Date(latest.timestamp * 1000).toISOString().split('T')[0]})`);
+      }
+    } catch (error) {
+      console.error('Price sync failed:', error);
       process.exit(1);
     } finally {
       db.close();
@@ -177,7 +210,7 @@ program
 program
   .command('emissions')
   .description('Show current emissions state from contract')
-  .option('--rsup-price <price>', 'RSUP price in USD for APY calculation', '0.10')
+  .option('--rsup-price <price>', 'RSUP price in USD (overrides DB price)')
   .action(async (options) => {
     const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
     const db = new DatabaseClient(dbPath);
@@ -203,9 +236,19 @@ program
       const emissionsData = await calculator.fetchEmissionsData();
       console.log(EmissionsCalculator.formatEmissionsData(emissionsData));
 
-      // Calculate pair emissions based on fee shares
-      const rsupPrice = parseFloat(options.rsupPrice) || 0.10;
-      console.log('\n');
+      // Resolve RSUP price: CLI flag > DB latest > default ($0.10)
+      let rsupPrice = 0.10;
+      const latestDbPrice = db.getLatestRSUPPrice();
+      if (latestDbPrice) {
+        rsupPrice = latestDbPrice.price_usd;
+      }
+      if (options.rsupPrice) {
+        const parsed = parseFloat(options.rsupPrice);
+        if (!isNaN(parsed) && parsed > 0) {
+          rsupPrice = parsed;
+        }
+      }
+      console.log(`\nUsing RSUP price: $${rsupPrice.toFixed(4)}`);
 
       // Get pair TVLs
       const defiLlama = new DefiLlamaFetcher(db);
@@ -274,7 +317,7 @@ program
 program
   .command('summary')
   .description('Show summary of all pairs with rewards APY')
-  .option('--rsup-price <price>', 'RSUP price in USD for emissions APY calculation', '0.10')
+  .option('--rsup-price <price>', 'RSUP price in USD (overrides DB price)')
   .action(async (options) => {
     const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
     const db = new DatabaseClient(dbPath);
@@ -283,14 +326,16 @@ program
       await db.init();
       const analyzer = new RealReturnAnalyzer(db);
 
-      // Set RSUP price if provided
-      const rsupPrice = parseFloat(options.rsupPrice);
-      if (!isNaN(rsupPrice) && rsupPrice > 0) {
-        analyzer.setRSUPPrice(rsupPrice);
+      // Override RSUP price if explicitly provided via flag
+      if (options.rsupPrice) {
+        const rsupPrice = parseFloat(options.rsupPrice);
+        if (!isNaN(rsupPrice) && rsupPrice > 0) {
+          analyzer.setRSUPPrice(rsupPrice);
+        }
       }
 
       const summaries = await analyzer.getSummary();
-      console.log(RealReturnAnalyzer.formatSummaryTable(summaries));
+      console.log(RealReturnAnalyzer.formatSummaryTable(summaries, analyzer.getRSUPPrice()));
     } catch (error) {
       console.error('Summary failed:', error);
       process.exit(1);

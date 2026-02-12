@@ -20,18 +20,50 @@ export class RealReturnAnalyzer {
   private defiLlama: DefiLlamaFetcher;
   private emissionsCalculator: EmissionsCalculator | null;
   private rsupPrice: number = DEFAULT_RSUP_PRICE;
+  private rsupPriceManuallySet: boolean = false;
 
   constructor(db: DatabaseClient) {
     this.db = db;
     this.defiLlama = new DefiLlamaFetcher(db);
     this.emissionsCalculator = createEmissionsCalculatorFromEnv(db);
+
+    // Auto-load latest RSUP price from database
+    const latestPrice = this.db.getLatestRSUPPrice();
+    if (latestPrice) {
+      this.rsupPrice = latestPrice.price_usd;
+    }
   }
 
   /**
-   * Set RSUP price for emissions APY calculation
+   * Manually set RSUP price for emissions APY calculation.
+   * When set, overrides both the DB price and the default.
    */
   setRSUPPrice(price: number): void {
     this.rsupPrice = price;
+    this.rsupPriceManuallySet = true;
+  }
+
+  /**
+   * Get the RSUP price to use for a given timestamp.
+   * If manually set via setRSUPPrice(), always returns that.
+   * Otherwise queries the DB for the closest price, falling back to the default.
+   */
+  private getRSUPPriceForTimestamp(timestamp: number): number {
+    if (this.rsupPriceManuallySet) {
+      return this.rsupPrice;
+    }
+    const dbPrice = this.db.getRSUPPriceAt(timestamp);
+    if (dbPrice) {
+      return dbPrice.price_usd;
+    }
+    return DEFAULT_RSUP_PRICE;
+  }
+
+  /**
+   * Get the current RSUP price (latest from DB, manual override, or default).
+   */
+  getRSUPPrice(): number {
+    return this.rsupPrice;
   }
 
   /**
@@ -231,6 +263,9 @@ export class RealReturnAnalyzer {
     const redemptionLoss = this.calculateRedemptionLossRate(pairAddress, startTime, endTime);
 
     // Get RSUP emissions APY (requires RPC)
+    // Use time-aware RSUP price: midpoint of analysis period
+    const midpointTimestamp = Math.floor((startTime + endTime) / 2);
+    const rsupPriceForPeriod = this.getRSUPPriceForTimestamp(midpointTimestamp);
     let rsupEmissionsAPY = 0;
     if (this.emissionsCalculator) {
       try {
@@ -242,7 +277,7 @@ export class RealReturnAnalyzer {
           pairTVLs.set(pairAddress.toLowerCase(), tvl);
 
           const emissionsAPYs = await this.emissionsCalculator.calculatePairEmissionsAPY(
-            this.rsupPrice,
+            rsupPriceForPeriod,
             pairTVLs
           );
 
@@ -313,12 +348,13 @@ export class RealReturnAnalyzer {
       }
     }
 
-    // Calculate RSUP emissions APY for all pairs
+    // Calculate RSUP emissions APY for all pairs (use latest price from DB or override)
+    const rsupPriceForSummary = this.rsupPrice;
     let emissionsAPYMap = new Map<string, PairEmissionsAPY>();
     if (this.emissionsCalculator) {
       try {
         const emissionsData = await this.emissionsCalculator.calculatePairEmissionsAPY(
-          this.rsupPrice,
+          rsupPriceForSummary,
           pairTVLs
         );
         for (const e of emissionsData) {
@@ -418,7 +454,7 @@ export class RealReturnAnalyzer {
   /**
    * Format summary table
    */
-  static formatSummaryTable(summaries: PairSummary[]): string {
+  static formatSummaryTable(summaries: PairSummary[], rsupPrice?: number): string {
     const header = [
       'Pair'.padEnd(18),
       'Supply'.padStart(7),
@@ -448,7 +484,7 @@ export class RealReturnAnalyzer {
     return [
       '',
       'Resupply Pairs Summary (Current Rates)',
-      `RSUP Price: $${DEFAULT_RSUP_PRICE} (update with --rsup-price flag)`,
+      `RSUP Price: $${(rsupPrice ?? DEFAULT_RSUP_PRICE).toFixed(4)} ${rsupPrice ? '(from DB or --rsup-price)' : '(default)'}`,
       separator,
       header,
       separator,

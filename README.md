@@ -107,7 +107,7 @@ RSUP token emissions distributed to Resupply borrowers.
 | Source | EmissionsController contract (RPC) for current state; Snowflake events for historical |
 | Variables | `emissionsRate`, `globalSupply`, receiver weights, pair fee shares |
 | Rate changes | `emissionsRate` changes every 52 epochs (~1 year) per the emissions schedule |
-| RSUP price | Hardcoded default $0.10, override with `--rsup-price` flag (not auto-fetched) |
+| RSUP price | Daily history fetched from DefiLlama coins API; falls back to $0.10 default or `--rsup-price` flag |
 | TVL source | DefiLlama current snapshot (even for historical analysis) |
 | Calculation | See [RSUP Emissions Calculation](#rsup-emissions-calculation) |
 
@@ -159,18 +159,23 @@ Primary source for historical on-chain events.
 
 ### 2. DefiLlama API
 
-Source for underlying pool rates and TVL.
+Source for underlying pool rates, TVL, and RSUP token price.
 
 | Endpoint | Data | Frequency |
 |----------|------|-----------|
 | `/pools` | Pool discovery and current rates | Real-time |
 | `/yields/chart/{pool}` | Historical APY and TVL | Daily |
+| `coins.llama.fi/chart/ethereum:{token}` | RSUP token price history | Daily |
 
-Response fields:
+Yields response fields:
 - `apyBase`: Base lending APY (%)
 - `apyReward`: CRV reward APY (%)
 - `tvlUsd`: Total value locked (USD)
 - `apy`: Combined APY (%)
+
+Coins response fields:
+- `prices[].timestamp`: Unix timestamp
+- `prices[].price`: USD price
 
 ### 3. Ethereum RPC
 
@@ -216,10 +221,16 @@ npx ts-node src/index.ts sync
 npx ts-node src/index.ts sync --full
 ```
 
-#### Sync underlying pool rates from DefiLlama
+#### Sync underlying pool rates and RSUP prices from DefiLlama
 
 ```bash
 npx ts-node src/index.ts sync-rates
+```
+
+This also syncs RSUP token price history. To sync prices separately:
+
+```bash
+npx ts-node src/index.ts sync-prices
 ```
 
 #### Sync emissions data via RPC
@@ -237,10 +248,10 @@ npx ts-node src/index.ts sync-emissions --source etherscan
 #### View all pairs summary
 
 ```bash
-# Default RSUP price ($0.10)
+# Uses latest RSUP price from DB (falls back to $0.10 if no prices synced)
 npx ts-node src/index.ts summary
 
-# Custom RSUP price
+# Override RSUP price
 npx ts-node src/index.ts summary --rsup-price 0.15
 ```
 
@@ -265,6 +276,10 @@ npx ts-node src/index.ts analyze \
 #### View current emissions state
 
 ```bash
+# Uses latest RSUP price from DB (falls back to $0.10 if no prices synced)
+npx ts-node src/index.ts emissions
+
+# Override RSUP price
 npx ts-node src/index.ts emissions --rsup-price 0.10
 ```
 
@@ -357,7 +372,7 @@ The tool uses SQLite to store synced data. Key tables:
 | **Averaging inconsistency** | Borrow APY uses time-weighted average; Supply APY and CRV Rewards use simple arithmetic mean |
 | **Leverage** | Fixed at 10x for all pairs, not configurable per-pair |
 | **RSUP not leveraged** | RSUP emissions APY is added directly, not multiplied by leverage (distributed per unit of debt) |
-| **RSUP price** | Not auto-fetched; defaults to $0.10 or manual `--rsup-price` input |
+| **RSUP price** | Fetched daily from DefiLlama; `analyze` uses price at period midpoint, `summary` uses latest; `--rsup-price` overrides |
 | **TVL for historical analysis** | Uses current DefiLlama snapshot even when analyzing past periods |
 | **Fee share window** | Always uses trailing 30-day window regardless of the `--from`/`--to` analysis period |
 | **Summary vs Analyze** | `summary` omits redemption loss rate (hardcoded to 0); only `analyze` includes it |
