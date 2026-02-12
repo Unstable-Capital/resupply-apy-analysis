@@ -106,13 +106,15 @@ export interface RealReturnResult {
     start: Date;
     end: Date;
   };
-  // Base rates
+  // Supply side (earned on collateral, scales with leverage)
   supplyAPY: number;          // Base lending APY from underlying pool
+  crvRewardAPY: number;       // CRV gauge rewards from Curve Lend pool
+  // Borrow side (paid on debt, scales with leverage)
   borrowAPY: number;          // Borrow rate from Resupply pair
-  spreadAPY: number;          // supply - borrow
+  // Spread = supplyAPY + crvRewardAPY - borrowAPY
+  spreadAPY: number;          // Net rate before leverage (includes CRV rewards)
 
-  // Rewards
-  crvRewardAPY: number;       // CRV rewards from Curve Lend pool
+  // Additional rewards (not leveraged)
   rsupEmissionsAPY: number;   // RSUP emissions from Resupply
 
   // Losses
@@ -123,7 +125,7 @@ export interface RealReturnResult {
   leveragedSpreadAPY: number; // spreadAPY * leverage
 
   // Totals
-  totalRewardsAPY: number;    // crvRewardAPY + rsupEmissionsAPY
+  totalRewardsAPY: number;    // rsupEmissionsAPY (non-leveraged rewards)
   realAPY: number;            // leveragedSpreadAPY + totalRewardsAPY - redemptionLossRate
 
   dataPoints: {
@@ -136,14 +138,16 @@ export interface RealReturnResult {
 export interface PairSummary {
   address: string;
   name: string;
-  // Base rates
+  // Supply side (scales with leverage)
   latestSupplyAPY: number;
-  latestBorrowAPY: number;
-  spreadAPY: number;
-  // Rewards
   crvRewardAPY: number;
+  // Borrow side (scales with leverage)
+  latestBorrowAPY: number;
+  // Spread = supply + CRV - borrow (before leverage)
+  spreadAPY: number;
+  // Additional rewards (not leveraged)
   rsupEmissionsAPY: number;
-  totalRewardsAPY: number;
+  totalRewardsAPY: number;    // rsupEmissionsAPY
   // Losses
   redemptionLossRate: number;
   // Totals (at max leverage)

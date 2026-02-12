@@ -30,13 +30,15 @@ This tool calculates the **real APY** of this strategy by analyzing on-chain dat
 ### Real APY Formula
 
 ```
-Real APY = Leveraged Spread APY + Total Rewards APY - Redemption Loss Rate
+Real APY = Leveraged Spread APY + RSUP Emissions APY - Redemption Loss Rate
 ```
 
 Where:
-- **Leveraged Spread APY** = (Supply APY - Borrow APY) × Leverage
-- **Total Rewards APY** = CRV Rewards APY + RSUP Emissions APY
+- **Leveraged Spread APY** = (Supply APY + CRV Rewards APY - Borrow APY) × Leverage
+- **RSUP Emissions APY** = RSUP token rewards (not leveraged)
 - **Redemption Loss Rate** = Annualized loss from protocol redemptions
+
+CRV rewards are included in the spread because they are earned on the supplied collateral position, which scales with leverage. RSUP emissions are distributed per unit of debt and are not leveraged.
 
 ### Component Breakdown
 
@@ -49,6 +51,7 @@ The base lending rate earned from the underlying Curve Lend pool.
 | Source | DefiLlama `/yields/chart/{pool}` API |
 | Variable | `apyBase` |
 | Frequency | Daily snapshots |
+| Aggregation | Simple arithmetic mean over the period |
 | Unit | Percentage (%) |
 
 #### 2. Borrow APY
@@ -60,19 +63,34 @@ The interest rate paid to borrow reUSD from Resupply pairs.
 | Source | On-chain `AddInterest` events |
 | Variable | `rate` (rate per second, 1e18 precision) |
 | Frequency | Per-block (when interest accrues) |
-| Calculation | `APY = ratePerSec × SECONDS_PER_YEAR × 100` |
+| Conversion | `APY = (ratePerSec / 1e18) × SECONDS_PER_YEAR × 100` |
+| Aggregation | Time-weighted average (each snapshot weighted by its duration in seconds) |
 
-#### 3. Spread APY
+#### 3. CRV Rewards APY
 
-The net interest rate difference before leverage.
+CRV token rewards distributed by Curve to liquidity providers. These are earned on the supplied collateral position and therefore scale with leverage.
+
+| Property | Description |
+|----------|-------------|
+| Source | DefiLlama `/yields/chart/{pool}` API |
+| Variable | `apyReward` |
+| Frequency | Daily snapshots |
+| Aggregation | Simple arithmetic mean over the period |
+| Unit | Percentage (%) |
+
+> **Note:** DefiLlama reports the minimum unboosted CRV gauge APY. Actual APY may be higher for depositors with veCRV boost.
+
+#### 4. Spread APY
+
+The net rate difference including CRV rewards, before leverage.
 
 ```
-Spread APY = Supply APY - Borrow APY
+Spread APY = Supply APY + CRV Rewards APY - Borrow APY
 ```
 
-A positive spread means you earn more from lending than you pay to borrow.
+A positive spread means the total earned from lending (base + CRV) exceeds the borrow cost.
 
-#### 4. Leveraged Spread APY
+#### 5. Leveraged Spread APY
 
 The spread amplified by leverage. Default max leverage is 10x.
 
@@ -80,35 +98,30 @@ The spread amplified by leverage. Default max leverage is 10x.
 Leveraged Spread APY = Spread APY × 10
 ```
 
-#### 5. CRV Rewards APY
-
-CRV token rewards distributed by Curve to liquidity providers.
-
-| Property | Description |
-|----------|-------------|
-| Source | DefiLlama `/yields/chart/{pool}` API |
-| Variable | `apyReward` |
-| Frequency | Daily snapshots |
-| Unit | Percentage (%) |
-
 #### 6. RSUP Emissions APY
 
 RSUP token emissions distributed to Resupply borrowers.
 
 | Property | Description |
 |----------|-------------|
-| Source | EmissionsController contract (RPC) |
-| Variables | `emissionsRate`, receiver weights, pair fee shares |
-| Frequency | Updated per epoch (~7 days) |
+| Source | EmissionsController contract (RPC) for current state; Snowflake events for historical |
+| Variables | `emissionsRate`, `globalSupply`, receiver weights, pair fee shares |
+| Rate changes | `emissionsRate` changes every 52 epochs (~1 year) per the emissions schedule |
+| RSUP price | Hardcoded default $0.10, override with `--rsup-price` flag (not auto-fetched) |
+| TVL source | DefiLlama current snapshot (even for historical analysis) |
 | Calculation | See [RSUP Emissions Calculation](#rsup-emissions-calculation) |
 
 ##### RSUP Emissions Calculation
 
-1. **Global emissions rate**: Percentage of RSUP supply emitted annually
-2. **Receiver distribution**: Emissions split among receivers (Debt, Insurance, Incentives, Retention)
-3. **Debt receiver share**: ~18.75% of emissions go to borrowers (pairs)
-4. **Fee-based distribution**: Each pair receives RSUP proportional to fees generated
-5. **APY conversion**: `(annual_RSUP × RSUP_price) / pair_TVL × 100`
+1. **Annual RSUP minted**: `globalSupply × (emissionsRate / 1e16) / 100`
+   - `globalSupply` increases over time as new RSUP is minted each epoch
+   - `emissionsRate` follows a declining schedule (Year 1: ~18.3%, Year 2: ~13.1%, ... Tail: ~2.0%)
+2. **Receiver distribution**: Emissions split among receivers by BPS weight (total = 10,000)
+   - Debt, Insurance, LP Incentives, Retention (weights are governance-controlled)
+3. **Debt receiver share**: Percentage of total emissions going to borrowers (varies with governance votes)
+4. **Fee-based distribution**: Each pair's share = `pairInterest / totalInterest` over trailing 30-day window
+   - Uses `AddInterest` event `interestEarned` values as proxy for protocol fees generated
+5. **APY conversion**: `(pairAnnualRSUP × rsupPrice) / pairTVL × 100`
 
 #### 7. Redemption Loss Rate
 
@@ -122,6 +135,10 @@ Loss incurred when positions are redeemed by the protocol.
 | Calculation | Sum of `(protocol_fee / total_borrow)` annualized |
 
 When a redemption occurs, affected borrowers pay a protocol fee (0.2-0.5% depending on date). This is calculated as a percentage of total borrows and annualized.
+
+Total borrow at each event is reconstructed from: `borrows - repays - debtReductions + interestAccrued`.
+
+> **Note:** The `summary` command currently **omits redemption losses** (hardcoded to 0). Only the `analyze` command includes them in the real APY calculation.
 
 ## Data Sources
 
@@ -231,8 +248,8 @@ Output:
 ```
 Pair               | Supply | Borrow | Spread |   CRV |  RSUP |  Lev10x |   Total |      TVL
 ------------------------------------------------------------------------------------------
-sDOLA/crvUSD       |  8.50% |  6.20% |  2.30% |  2.1% |  1.0% |   23.0% |   26.1% |   $1.8M
-sfrxUSD/crvUSD     |  5.20% |  4.10% |  1.10% |  1.5% |  1.1% |   11.0% |   13.6% |   $0.4M
+sDOLA/crvUSD       |  8.50% |  6.20% |  4.40% |  2.1% |  1.0% |   44.0% |   45.0% |   $1.8M
+sfrxUSD/crvUSD     |  5.20% |  4.10% |  2.60% |  1.5% |  1.1% |   26.0% |   27.1% |   $0.4M
 ...
 ```
 
@@ -332,6 +349,20 @@ The tool uses SQLite to store synced data. Key tables:
 | `receiver_weights` | Historical receiver weight changes |
 | `rsup_supply` | RSUP mint events and cumulative supply |
 | `sync_state` | Last synced block per contract |
+
+## Known Limitations
+
+| Area | Limitation |
+|------|-----------|
+| **Averaging inconsistency** | Borrow APY uses time-weighted average; Supply APY and CRV Rewards use simple arithmetic mean |
+| **Leverage** | Fixed at 10x for all pairs, not configurable per-pair |
+| **RSUP not leveraged** | RSUP emissions APY is added directly, not multiplied by leverage (distributed per unit of debt) |
+| **RSUP price** | Not auto-fetched; defaults to $0.10 or manual `--rsup-price` input |
+| **TVL for historical analysis** | Uses current DefiLlama snapshot even when analyzing past periods |
+| **Fee share window** | Always uses trailing 30-day window regardless of the `--from`/`--to` analysis period |
+| **Summary vs Analyze** | `summary` omits redemption loss rate (hardcoded to 0); only `analyze` includes it |
+| **RSUP supply in historical calc** | Uses supply at period end, not time-weighted average across the period |
+| **Receiver weights in historical calc** | Sampled at period midpoint, not time-weighted |
 
 ## License
 

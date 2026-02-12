@@ -257,11 +257,13 @@ export class RealReturnAnalyzer {
     }
 
     const borrowAPY = borrowResult.avgAPY;
-    const spreadAPY = supplyAPY - borrowAPY;
+    // Spread includes CRV rewards since they are earned on the supplied position
+    const spreadAPY = supplyAPY + crvRewardAPY - borrowAPY;
     const maxLeverage = DEFAULT_MAX_LEVERAGE;
     const leveragedSpreadAPY = spreadAPY * maxLeverage;
-    const totalRewardsAPY = crvRewardAPY + rsupEmissionsAPY;
-    // Real APY = leveraged spread + rewards - redemption losses
+    // RSUP emissions are not leveraged (distributed per unit of debt, not supply)
+    const totalRewardsAPY = rsupEmissionsAPY;
+    // Real APY = leveraged spread (incl. CRV) + RSUP emissions - redemption losses
     const realAPY = leveragedSpreadAPY + totalRewardsAPY - redemptionLoss.lossRate;
 
     return {
@@ -342,8 +344,9 @@ export class RealReturnAnalyzer {
 
       const latestSupplyAPY = currentAPY?.apyBase ?? 0;
       const latestBorrowAPY = borrowResult.avgAPY;
-      const spreadAPY = latestSupplyAPY - latestBorrowAPY;
       const crvRewardAPY = currentAPY?.apyReward ?? 0;
+      // Spread includes CRV rewards since they are earned on the supplied position
+      const spreadAPY = latestSupplyAPY + crvRewardAPY - latestBorrowAPY;
       const tvlUsd = currentAPY?.tvlUsd ?? 0;
 
       // Get RSUP emissions APY from pre-calculated map
@@ -351,7 +354,7 @@ export class RealReturnAnalyzer {
       const rsupEmissionsAPY = pairEmissions?.emissionsAPY ?? 0;
 
       const leveragedSpreadAPY = spreadAPY * DEFAULT_MAX_LEVERAGE;
-      const totalRewardsAPY = crvRewardAPY + rsupEmissionsAPY;
+      const totalRewardsAPY = rsupEmissionsAPY;
       const realAPY = leveragedSpreadAPY + totalRewardsAPY;
 
       summaries.push({
@@ -383,20 +386,23 @@ export class RealReturnAnalyzer {
       `\n=== ${result.pairName} (${result.pair}) ===`,
       `Period: ${result.period.start.toISOString().split('T')[0]} to ${result.period.end.toISOString().split('T')[0]}`,
       '',
-      'Base Rates:',
-      `  Supply APY (Curve Lend):    ${result.supplyAPY.toFixed(2)}%`,
-      `  Borrow APY (Resupply):      ${result.borrowAPY.toFixed(2)}%`,
-      `  Spread APY:                 ${result.spreadAPY.toFixed(2)}%`,
-      '',
-      'Rewards:',
+      'Supply Side (earned on collateral):',
+      `  Base Supply APY:            ${result.supplyAPY.toFixed(2)}%`,
       `  CRV Reward APY:             ${result.crvRewardAPY.toFixed(2)}%`,
-      `  RSUP Emissions APY:         ${result.rsupEmissionsAPY.toFixed(2)}%`,
-      `  Total Rewards APY:          ${result.totalRewardsAPY.toFixed(2)}%`,
+      `  Total Supply APY:           ${(result.supplyAPY + result.crvRewardAPY).toFixed(2)}%`,
+      '',
+      'Borrow Side (paid on debt):',
+      `  Borrow APY (Resupply):      ${result.borrowAPY.toFixed(2)}%`,
+      '',
+      `Spread APY (supply + CRV - borrow): ${result.spreadAPY.toFixed(2)}%`,
       '',
       `Leverage: ${result.maxLeverage}x`,
       `  Leveraged Spread APY:       ${result.leveragedSpreadAPY.toFixed(2)}%`,
       '',
-      `  Redemption Loss Rate:       ${result.redemptionLossRate.toFixed(4)}%`,
+      'Additional Rewards:',
+      `  RSUP Emissions APY:         ${result.rsupEmissionsAPY.toFixed(2)}%`,
+      '',
+      `  Redemption Loss Rate:       -${result.redemptionLossRate.toFixed(4)}%`,
       '',
       `  === TOTAL REAL APY:         ${result.realAPY.toFixed(2)}% ===`,
       '',
@@ -449,8 +455,8 @@ export class RealReturnAnalyzer {
       ...rows,
       separator,
       '',
-      'Legend: Supply/Borrow/Spread = base rates, CRV = Curve rewards, RSUP = Resupply emissions',
-      'Lev10x = Spread × 10, Total = Lev10x + CRV + RSUP',
+      'Legend: Supply = base lending rate, CRV = Curve gauge rewards, Spread = Supply + CRV - Borrow',
+      'Lev10x = Spread × 10, Total = Lev10x + RSUP',
       '',
     ].join('\n');
   }
