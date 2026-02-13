@@ -108,7 +108,7 @@ RSUP token emissions distributed to Resupply borrowers.
 | Variables | `emissionsRate`, `globalSupply`, receiver weights, pair fee shares |
 | Rate changes | `emissionsRate` changes every 52 epochs (~1 year) per the emissions schedule |
 | RSUP price | Daily history fetched from DefiLlama coins API; falls back to $0.10 default or `--rsup-price` flag |
-| TVL source | DefiLlama current snapshot (even for historical analysis) |
+| Denominator | `totalBorrow` from daily archive RPC snapshots (see `sync-borrows`); falls back to DefiLlama TVL if unavailable |
 | Calculation | See [RSUP Emissions Calculation](#rsup-emissions-calculation) |
 
 ##### RSUP Emissions Calculation
@@ -121,7 +121,9 @@ RSUP token emissions distributed to Resupply borrowers.
 3. **Debt receiver share**: Percentage of total emissions going to borrowers (varies with governance votes)
 4. **Fee-based distribution**: Each pair's share = `pairInterest / totalInterest` over trailing 30-day window
    - Uses `AddInterest` event `interestEarned` values as proxy for protocol fees generated
-5. **APY conversion**: `(pairAnnualRSUP × rsupPrice) / pairTVL × 100`
+5. **APY conversion**: `(pairAnnualRSUP × rsupPrice) / pairTotalBorrow × 100`
+   - Uses daily `totalBorrow()` snapshots from archive RPC (run `sync-borrows`)
+   - Falls back to DefiLlama `tvlUsd` if totalBorrow data is unavailable
 
 #### 7. Redemption Loss Rate
 
@@ -129,14 +131,26 @@ Loss incurred when positions are redeemed by the protocol.
 
 | Property | Description |
 |----------|-------------|
-| Source | On-chain `Redeemed` events |
-| Variables | `protocol_fee`, total borrow at event time |
+| Source | On-chain `Redeemed` events + archive RPC `totalBorrow()` |
+| Variables | `protocol_fee`, `totalBorrow.amount` at redemption block |
 | Frequency | Per redemption event |
-| Calculation | Sum of `(protocol_fee / total_borrow)` annualized |
+| Calculation | Multiplicative compounding, compound annualized |
 
-When a redemption occurs, affected borrowers pay a protocol fee (0.2-0.5% depending on date). This is calculated as a percentage of total borrows and annualized.
+When a redemption occurs, all borrowers lose pro-rata via the WriteOffToken mechanism. Because reUSD trades below peg, the debt reduction at face value roughly equals collateral reduction at market value, making the protocol fee the net loss to borrowers.
 
-Total borrow at each event is reconstructed from: `borrows - repays - debtReductions + interestAccrued`.
+##### Multiplicative Compounding
+
+For each redemption event *i*:
+```
+loss_i = protocolFee_i / totalBorrow_i
+remaining = ∏(1 - loss_i)
+periodLoss = 1 - remaining
+annualizedLoss = 1 - (1 - periodLoss)^(365.25 / periodDays)
+```
+
+##### totalBorrow Data Source
+
+`totalBorrow.amount` is fetched via archive RPC (`eth_call` at the redemption's block number). Run `sync-borrows` after syncing events to populate this data. Falls back to event-reconstructed estimate if archive data is unavailable.
 
 > **Note:** The `summary` command currently **omits redemption losses** (hardcoded to 0). Only the `analyze` command includes them in the real APY calculation.
 
@@ -177,15 +191,16 @@ Coins response fields:
 - `prices[].timestamp`: Unix timestamp
 - `prices[].price`: USD price
 
-### 3. Ethereum RPC
+### 3. Ethereum RPC (Archive)
 
-Direct contract calls for current state.
+Direct contract calls for current and historical state. Requires an archive node for historical `totalBorrow()` queries.
 
-| Contract | Methods |
-|----------|---------|
-| EmissionsController | `emissionsRate()`, `idToReceiver()`, `getEpoch()` |
-| RSUP Token | `totalSupply()` |
-| Receivers | `name()` |
+| Contract | Methods | Archive Required |
+|----------|---------|-----------------|
+| EmissionsController | `emissionsRate()`, `idToReceiver()`, `getEpoch()` | No |
+| RSUP Token | `totalSupply()` | No |
+| Receivers | `name()` | No |
+| Resupply Pairs | `totalBorrow()` | Yes (historical blocks) |
 
 ### 4. Etherscan API (Alternative)
 
@@ -242,6 +257,30 @@ npx ts-node src/index.ts sync-emissions --source rpc
 # Using Etherscan API
 npx ts-node src/index.ts sync-emissions --source etherscan
 ```
+
+#### Sync totalBorrow snapshots via archive RPC
+
+```bash
+# Full sync: redemption backfill + daily snapshots for all pairs
+npx ts-node src/index.ts sync-borrows
+
+# Daily snapshots only (skip redemption backfill)
+npx ts-node src/index.ts sync-borrows --daily-only
+
+# Redemption backfill only (skip daily snapshots)
+npx ts-node src/index.ts sync-borrows --redemptions-only
+
+# Lower concurrency for rate-limited RPCs
+npx ts-node src/index.ts sync-borrows --concurrency 5
+```
+
+Fetches `totalBorrow()` from pair contracts via archive RPC. Does two things:
+1. **Redemption backfill**: Fetches `totalBorrow.amount` at each redemption event's block number for accurate redemption loss calculations
+2. **Daily snapshots**: Fetches `totalBorrow.amount` once per day for each pair, used as the denominator in emissions APY calculations
+
+Incremental — re-running only fetches missing days. Concurrent — all pairs are processed in parallel (default 20 concurrent RPC calls). Logs progress monthly per pair.
+
+Requires `ETH_RPC_URL` pointing to an archive node (Alchemy, Ankr, dRPC all offer free archive access).
 
 ### Analysis Commands
 
@@ -363,6 +402,7 @@ The tool uses SQLite to store synced data. Key tables:
 | `emission_rates` | RSUP emission rate history |
 | `receiver_weights` | Historical receiver weight changes |
 | `rsup_supply` | RSUP mint events and cumulative supply |
+| `pair_total_borrow` | Daily totalBorrow snapshots per pair (archive RPC) |
 | `sync_state` | Last synced block per contract |
 
 ## Known Limitations
@@ -373,9 +413,10 @@ The tool uses SQLite to store synced data. Key tables:
 | **Leverage** | Fixed at 10x for all pairs, not configurable per-pair |
 | **RSUP not leveraged** | RSUP emissions APY is added directly, not multiplied by leverage (distributed per unit of debt) |
 | **RSUP price** | Fetched daily from DefiLlama; `analyze` uses price at period midpoint, `summary` uses latest; `--rsup-price` overrides |
-| **TVL for historical analysis** | Uses current DefiLlama snapshot even when analyzing past periods |
+| **Emissions denominator** | Uses DefiLlama TVL (supply-side) as fallback; `totalBorrow` (debt-side) is more accurate since RSUP is distributed per unit of debt. Run `sync-borrows` to populate daily totalBorrow snapshots |
 | **Fee share window** | Always uses trailing 30-day window regardless of the `--from`/`--to` analysis period |
 | **Summary vs Analyze** | `summary` omits redemption loss rate (hardcoded to 0); only `analyze` includes it |
+| **Redemption totalBorrow fallback** | If `sync-borrows` hasn't been run, falls back to event-reconstructed totalBorrow estimate (less accurate) |
 | **RSUP supply in historical calc** | Uses supply at period end, not time-weighted average across the period |
 | **Receiver weights in historical calc** | Sampled at period midpoint, not time-weighted |
 

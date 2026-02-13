@@ -109,10 +109,17 @@ export class RealReturnAnalyzer {
   }
 
   /**
-   * Calculate redemption loss rate.
-   * For each redemption event, calculate: protocol_fee / total_borrow_at_event
-   * Sum all percentages to get cumulative loss rate over the period.
-   * Then annualize based on the period duration.
+   * Calculate redemption loss rate using multiplicative compounding.
+   *
+   * For each redemption event:
+   *   loss_i = protocolFee_i / totalBorrow_i  (from archive RPC)
+   *   remaining *= (1 - loss_i)
+   *
+   * Period loss = 1 - remaining
+   * Annualized loss = 1 - (1 - periodLoss)^(365.25/periodDays)
+   *
+   * Uses archive-fetched totalBorrow when available, falls back to
+   * event-reconstructed estimate with a warning.
    */
   private calculateRedemptionLossRate(
     pairAddress: string,
@@ -122,6 +129,7 @@ export class RealReturnAnalyzer {
     lossRate: number;  // Annualized loss rate as percentage
     totalProtocolFees: bigint;
     eventCount: number;
+    archiveDataComplete: boolean;
   } {
     const redemptions = this.db.getRedemptions(pairAddress, startTime, endTime);
 
@@ -129,36 +137,64 @@ export class RealReturnAnalyzer {
       return {
         lossRate: 0,
         totalProtocolFees: BigInt(0),
-        eventCount: 0
+        eventCount: 0,
+        archiveDataComplete: true,
       };
     }
 
-    let cumulativeLossPct = 0;
+    let remaining = 1.0;  // Multiplicative compounding: start at 1
     let totalProtocolFees = BigInt(0);
+    let archiveMissing = 0;
 
     for (const redemption of redemptions) {
       const protocolFee = BigInt(redemption.protocol_fee);
       totalProtocolFees += protocolFee;
 
-      // Get total borrow at the time of the redemption
-      const totalBorrow = this.db.getTotalBorrowAt(pairAddress, redemption.timestamp);
+      // Prefer archive-fetched totalBorrow, fall back to event-reconstructed
+      let totalBorrow: bigint;
+      const archiveTotalBorrow = redemption.total_borrow_at_event
+        ? BigInt(redemption.total_borrow_at_event)
+        : null;
+
+      if (archiveTotalBorrow !== null && archiveTotalBorrow > 0n) {
+        totalBorrow = archiveTotalBorrow;
+      } else {
+        archiveMissing++;
+        // Fall back to event-reconstructed estimate
+        totalBorrow = this.db.getTotalBorrowAt(pairAddress, redemption.timestamp);
+      }
 
       if (totalBorrow > 0n) {
-        // Calculate loss as percentage: (protocolFee / totalBorrow) * 100
-        const lossPct = Number(protocolFee * 10000n / totalBorrow) / 100;
-        cumulativeLossPct += lossPct;
+        // loss_i as a fraction (not percentage)
+        const lossFraction = Number(protocolFee) / Number(totalBorrow);
+        remaining *= (1 - lossFraction);
       }
     }
 
-    // Annualize the loss rate
-    const periodDuration = endTime - startTime;
-    const annualizationFactor = SECONDS_PER_YEAR / periodDuration;
-    const annualizedLossRate = cumulativeLossPct * annualizationFactor;
+    if (archiveMissing > 0) {
+      console.warn(
+        `  Warning: ${archiveMissing}/${redemptions.length} redemptions missing archive totalBorrow data. ` +
+        `Run 'sync-borrows' to fetch from archive RPC.`
+      );
+    }
+
+    // Period loss = 1 - remaining
+    const periodLoss = 1 - remaining;
+
+    // Compound annualization: annualizedLoss = 1 - (1 - periodLoss)^(365.25/periodDays)
+    const periodDays = (endTime - startTime) / (24 * 60 * 60);
+    let annualizedLossRate: number;
+    if (periodDays > 0 && periodLoss > 0) {
+      annualizedLossRate = (1 - Math.pow(1 - periodLoss, 365.25 / periodDays)) * 100;
+    } else {
+      annualizedLossRate = 0;
+    }
 
     return {
       lossRate: annualizedLossRate,
       totalProtocolFees,
       eventCount: redemptions.length,
+      archiveDataComplete: archiveMissing === 0,
     };
   }
 

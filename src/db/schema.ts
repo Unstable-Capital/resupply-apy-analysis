@@ -164,4 +164,23 @@ CREATE TABLE IF NOT EXISTS borrow_events (
 
 CREATE INDEX IF NOT EXISTS idx_borrow_events_pair_time
 ON borrow_events(pair_address, timestamp);
+
+-- Daily totalBorrow snapshots fetched via archive RPC
+CREATE TABLE IF NOT EXISTS pair_total_borrow (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pair_address TEXT NOT NULL,
+  block_number INTEGER NOT NULL,
+  timestamp INTEGER NOT NULL,
+  total_borrow TEXT NOT NULL,
+  UNIQUE(pair_address, block_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pair_total_borrow_pair_time
+ON pair_total_borrow(pair_address, timestamp);
+`;
+
+// Migration: add total_borrow_at_event column to redemptions table.
+// This stores the on-chain totalBorrow.amount fetched via archive RPC at the redemption block.
+export const MIGRATION_ADD_TOTAL_BORROW = `
+ALTER TABLE redemptions ADD COLUMN total_borrow_at_event TEXT;
 `;

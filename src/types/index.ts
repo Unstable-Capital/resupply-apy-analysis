@@ -60,6 +60,7 @@ export interface RedemptionRow {
   collateral_freed: string;
   protocol_fee: string;
   debt_reduction: string;
+  total_borrow_at_event: string | null;  // Archive RPC-fetched totalBorrow.amount
 }
 
 export interface UnderlyingRateRow {

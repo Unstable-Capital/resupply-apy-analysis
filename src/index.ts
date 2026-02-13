@@ -206,6 +206,54 @@ program
     }
   });
 
+// Sync totalBorrow snapshots via archive RPC
+program
+  .command('sync-borrows')
+  .description('Fetch daily totalBorrow snapshots + redemption totalBorrow via archive RPC')
+  .option('--concurrency <n>', 'Max concurrent RPC calls', '20')
+  .option('--redemptions-only', 'Only backfill redemption events (skip daily snapshots)')
+  .option('--daily-only', 'Only fetch daily snapshots (skip redemption backfill)')
+  .action(async (options) => {
+    const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
+    const db = new DatabaseClient(dbPath);
+
+    try {
+      await db.init();
+
+      if (!process.env.ETH_RPC_URL) {
+        console.error('Error: ETH_RPC_URL not set in environment');
+        console.error('An archive node is required (Alchemy, Ankr, dRPC, etc.)');
+        process.exit(1);
+      }
+
+      const { createRPCPairFetcherFromEnv } = await import('./fetchers/rpc-pair');
+      const fetcher = createRPCPairFetcherFromEnv(db);
+      const concurrency = parseInt(options.concurrency) || 20;
+
+      // Step 1: Backfill redemption totalBorrows
+      if (!options.dailyOnly) {
+        console.log('=== Backfilling Redemption totalBorrow ===\n');
+        const redemptionResult = await fetcher.backfillRedemptionTotalBorrows(concurrency);
+        console.log(`  Updated: ${redemptionResult.updated}, Skipped: ${redemptionResult.skipped}, Failed: ${redemptionResult.failed}`);
+      }
+
+      // Step 2: Sync daily totalBorrow snapshots
+      if (!options.redemptionsOnly) {
+        console.log('\n=== Syncing Daily totalBorrow Snapshots ===\n');
+        const dailyResult = await fetcher.syncDailyTotalBorrows(concurrency);
+        console.log(`\nDaily sync complete:`);
+        console.log(`  Pairs: ${dailyResult.pairs}`);
+        console.log(`  Snapshots: ${dailyResult.snapshots}`);
+        console.log(`  Failed: ${dailyResult.failed}`);
+      }
+    } catch (error) {
+      console.error('Sync failed:', error);
+      process.exit(1);
+    } finally {
+      db.close();
+    }
+  });
+
 // Show current emissions state (RPC only)
 program
   .command('emissions')

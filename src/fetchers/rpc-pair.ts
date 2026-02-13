@@ -1,0 +1,319 @@
+import { ethers } from 'ethers';
+import { DatabaseClient } from '../db/client';
+import { PAIRS, getPairByAddress } from '../config/contracts';
+
+// Resupply Pair ABI - totalBorrow returns VaultAccount (uint128 amount, uint128 shares)
+const PAIR_ABI = [
+  'function totalBorrow() view returns (uint128 amount, uint128 shares)',
+];
+
+// Seconds per day
+const DAY_SECONDS = 86400;
+
+// Average Ethereum block time (~12 seconds)
+const AVG_BLOCK_TIME = 12;
+
+/**
+ * Run async tasks with a concurrency limit.
+ */
+async function asyncPool<T, R>(
+  concurrency: number,
+  items: T[],
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  const executing = new Set<Promise<void>>();
+
+  for (const item of items) {
+    const p = fn(item).then(r => {
+      results.push(r);
+      executing.delete(p);
+    });
+    executing.add(p);
+    if (executing.size >= concurrency) {
+      await Promise.race(executing);
+    }
+  }
+
+  await Promise.all(executing);
+  return results;
+}
+
+export class RPCPairFetcher {
+  private provider: ethers.JsonRpcProvider;
+  private db: DatabaseClient;
+
+  constructor(rpcUrl: string, db: DatabaseClient) {
+    this.provider = new ethers.JsonRpcProvider(rpcUrl);
+    this.db = db;
+  }
+
+  /**
+   * Fetch totalBorrow.amount for a pair at a specific block number.
+   * Requires an archive node.
+   */
+  async getTotalBorrowAtBlock(pairAddress: string, blockNumber: number): Promise<bigint> {
+    const pair = new ethers.Contract(pairAddress, PAIR_ABI, this.provider);
+    const [amount] = await pair.totalBorrow({ blockTag: blockNumber });
+    return BigInt(amount);
+  }
+
+  /**
+   * Estimate the block number for a given timestamp using a reference block.
+   */
+  private estimateBlockForTimestamp(
+    targetTimestamp: number,
+    refBlock: number,
+    refTimestamp: number
+  ): number {
+    const diff = targetTimestamp - refTimestamp;
+    const blockDiff = Math.floor(diff / AVG_BLOCK_TIME);
+    return Math.max(0, refBlock + blockDiff);
+  }
+
+  /**
+   * Backfill totalBorrow for all redemption events that don't have it yet.
+   */
+  async backfillRedemptionTotalBorrows(concurrency: number = 10): Promise<{
+    updated: number;
+    skipped: number;
+    failed: number;
+  }> {
+    const redemptions = this.db.getRedemptionsMissingTotalBorrow();
+
+    if (redemptions.length === 0) {
+      console.log('All redemptions already have totalBorrow data.');
+      return { updated: 0, skipped: 0, failed: 0 };
+    }
+
+    console.log(`Found ${redemptions.length} redemptions needing totalBorrow backfill...`);
+
+    let updated = 0;
+    let skipped = 0;
+    let failed = 0;
+    let archiveFailures = 0;
+
+    await asyncPool(concurrency, redemptions, async (redemption) => {
+      try {
+        const totalBorrow = await this.getTotalBorrowAtBlock(
+          redemption.pair_address,
+          redemption.block_number
+        );
+
+        if (totalBorrow > 0n) {
+          this.db.updateRedemptionTotalBorrow(redemption.id, totalBorrow.toString());
+          updated++;
+        } else {
+          this.db.updateRedemptionTotalBorrow(redemption.id, '0');
+          skipped++;
+        }
+
+        const done = updated + skipped + failed;
+        if (done % 10 === 0 || done === redemptions.length) {
+          process.stdout.write(
+            `\r  Redemptions: ${done}/${redemptions.length}` +
+            ` (${updated} updated, ${skipped} zero, ${failed} failed)`
+          );
+        }
+      } catch (error: any) {
+        failed++;
+        const msg = error.message || String(error);
+        if (msg.includes('missing trie node') || msg.includes('archive')) {
+          archiveFailures++;
+          if (archiveFailures <= 1) {
+            console.error(
+              `\n  Block ${redemption.block_number}: Archive data not available.`
+            );
+          }
+        } else {
+          console.error(`\n  Failed at block ${redemption.block_number}: ${msg}`);
+        }
+      }
+    });
+
+    if (archiveFailures > 1) {
+      console.error(`\n  ${archiveFailures} archive failures. Ensure ETH_RPC_URL is an archive node.`);
+    }
+
+    console.log(''); // newline after progress
+    return { updated, skipped, failed };
+  }
+
+  /**
+   * Sync daily totalBorrow snapshots for all pairs.
+   * Fetches totalBorrow() at approximately one block per day.
+   * Incremental: skips dates already in DB.
+   * Concurrent: processes all pairs in parallel with shared RPC concurrency.
+   */
+  async syncDailyTotalBorrows(concurrency: number = 20): Promise<{
+    pairs: number;
+    snapshots: number;
+    failed: number;
+  }> {
+    // Get reference point for block estimation
+    const currentBlock = await this.provider.getBlockNumber();
+    const currentBlockData = await this.provider.getBlock(currentBlock);
+    if (!currentBlockData) {
+      throw new Error('Failed to fetch current block');
+    }
+    const currentTimestamp = currentBlockData.timestamp;
+
+    console.log(`Current block: ${currentBlock} (${new Date(currentTimestamp * 1000).toISOString().split('T')[0]})`);
+
+    // Build work items for all pairs
+    const allWork: Array<{
+      pairAddress: string;
+      pairName: string;
+      targetTimestamp: number;
+      estimatedBlock: number;
+    }> = [];
+
+    for (const [, pairConfig] of Object.entries(PAIRS)) {
+      const pairAddress = pairConfig.address.toLowerCase();
+
+      // Find where to resume from
+      const latestSnapshot = this.db.getLatestTotalBorrowSnapshot(pairAddress);
+      let startTimestamp: number;
+
+      if (latestSnapshot) {
+        // Resume from day after latest snapshot
+        startTimestamp = latestSnapshot.timestamp + DAY_SECONDS;
+      } else {
+        // Find earliest event for this pair to determine start date
+        const rates = this.db.getInterestRates(pairAddress);
+        if (rates.length > 0) {
+          // Start from the day of the first event
+          const firstEventTs = rates[0].timestamp;
+          startTimestamp = firstEventTs - (firstEventTs % DAY_SECONDS); // Floor to day
+        } else {
+          console.log(`  ${pairConfig.name}: No events found, skipping`);
+          continue;
+        }
+      }
+
+      // Generate daily targets up to yesterday (today is incomplete)
+      const yesterdayTimestamp = currentTimestamp - (currentTimestamp % DAY_SECONDS) - DAY_SECONDS;
+
+      if (startTimestamp > yesterdayTimestamp) {
+        const existingCount = this.db.getTotalBorrowSnapshotCount(pairAddress);
+        console.log(`  ${pairConfig.name}: Up to date (${existingCount} snapshots)`);
+        continue;
+      }
+
+      let count = 0;
+      for (let ts = startTimestamp; ts <= yesterdayTimestamp; ts += DAY_SECONDS) {
+        const estimatedBlock = this.estimateBlockForTimestamp(ts, currentBlock, currentTimestamp);
+        allWork.push({
+          pairAddress,
+          pairName: pairConfig.name,
+          targetTimestamp: ts,
+          estimatedBlock,
+        });
+        count++;
+      }
+
+      console.log(`  ${pairConfig.name}: ${count} days to fetch`);
+    }
+
+    if (allWork.length === 0) {
+      console.log('\nAll pairs up to date.');
+      return { pairs: Object.keys(PAIRS).length, snapshots: 0, failed: 0 };
+    }
+
+    console.log(`\nFetching ${allWork.length} daily snapshots across ${Object.keys(PAIRS).length} pairs (concurrency: ${concurrency})...\n`);
+
+    // Track progress per pair per month
+    const progress = new Map<string, { done: number; total: number; lastLoggedMonth: string }>();
+    for (const w of allWork) {
+      const existing = progress.get(w.pairAddress);
+      if (!existing) {
+        progress.set(w.pairAddress, { done: 0, total: 0, lastLoggedMonth: '' });
+      }
+      progress.get(w.pairAddress)!.total++;
+    }
+
+    let totalDone = 0;
+    let totalFailed = 0;
+    const batch: Array<{
+      pairAddress: string;
+      blockNumber: number;
+      timestamp: number;
+      totalBorrow: string;
+    }> = [];
+
+    await asyncPool(concurrency, allWork, async (work) => {
+      try {
+        const totalBorrow = await this.getTotalBorrowAtBlock(
+          work.pairAddress,
+          work.estimatedBlock
+        );
+
+        batch.push({
+          pairAddress: work.pairAddress,
+          blockNumber: work.estimatedBlock,
+          timestamp: work.targetTimestamp,
+          totalBorrow: totalBorrow.toString(),
+        });
+
+        totalDone++;
+        const pairProgress = progress.get(work.pairAddress)!;
+        pairProgress.done++;
+
+        // Log monthly progress
+        const date = new Date(work.targetTimestamp * 1000);
+        const monthKey = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+
+        if (monthKey !== pairProgress.lastLoggedMonth) {
+          pairProgress.lastLoggedMonth = monthKey;
+          const borrowFormatted = (Number(totalBorrow) / 1e18).toLocaleString(undefined, {
+            maximumFractionDigits: 0,
+          });
+          console.log(
+            `  ${work.pairName.padEnd(18)} ${monthKey}  ` +
+            `totalBorrow: ${borrowFormatted.padStart(15)} reUSD  ` +
+            `(${pairProgress.done}/${pairProgress.total})`
+          );
+        }
+
+        // Flush batch to DB periodically
+        if (batch.length >= 50) {
+          this.db.insertTotalBorrowSnapshots(batch.splice(0));
+        }
+      } catch (error: any) {
+        totalFailed++;
+        totalDone++;
+        const msg = error.message || String(error);
+        if (msg.includes('missing trie node') || msg.includes('archive')) {
+          // Only log first archive failure per pair
+          const pairProgress = progress.get(work.pairAddress)!;
+          if (pairProgress.done === 0) {
+            console.error(`  ${work.pairName}: Archive data not available at block ${work.estimatedBlock}`);
+          }
+          pairProgress.done++;
+        }
+      }
+    });
+
+    // Flush remaining batch
+    if (batch.length > 0) {
+      this.db.insertTotalBorrowSnapshots(batch.splice(0));
+    }
+
+    return {
+      pairs: progress.size,
+      snapshots: totalDone - totalFailed,
+      failed: totalFailed,
+    };
+  }
+}
+
+/**
+ * Create RPC pair fetcher from environment
+ */
+export function createRPCPairFetcherFromEnv(db: DatabaseClient): RPCPairFetcher {
+  const rpcUrl = process.env.ETH_RPC_URL;
+  if (!rpcUrl) {
+    throw new Error('ETH_RPC_URL not set in environment');
+  }
+  return new RPCPairFetcher(rpcUrl, db);
+}

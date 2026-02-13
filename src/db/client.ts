@@ -1,7 +1,7 @@
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
 import * as fs from 'fs';
 import * as path from 'path';
-import { SCHEMA_SQL } from './schema';
+import { SCHEMA_SQL, MIGRATION_ADD_TOTAL_BORROW } from './schema';
 import {
   InterestRateRow,
   RedemptionRow,
@@ -59,6 +59,10 @@ export class DatabaseClient {
 
     // Initialize schema
     this.db.run(SCHEMA_SQL);
+
+    // Run migrations
+    this.runMigrations();
+
     this.save();
   }
 
@@ -67,6 +71,25 @@ export class DatabaseClient {
       const data = this.db.export();
       const buffer = Buffer.from(data);
       fs.writeFileSync(this.dbPath, buffer);
+    }
+  }
+
+  private runMigrations(): void {
+    if (!this.db) return;
+
+    // Check if total_borrow_at_event column exists on redemptions
+    try {
+      this.db.exec(`SELECT total_borrow_at_event FROM redemptions LIMIT 0`);
+    } catch {
+      // Column doesn't exist, run migration
+      try {
+        this.db.run(MIGRATION_ADD_TOTAL_BORROW);
+      } catch (e: any) {
+        // Ignore "duplicate column" errors if migration already ran
+        if (!e.message?.includes('duplicate column')) {
+          throw e;
+        }
+      }
     }
   }
 
@@ -1070,6 +1093,9 @@ export class DatabaseClient {
 
   /**
    * Calculate total borrow amount for a pair at a given timestamp.
+   * DEPRECATED: Use getArchiveTotalBorrowAt() for accurate results.
+   * This reconstructs from events which is fragile and doesn't account for
+   * the effect of redemptions on totalBorrow correctly.
    * totalBorrow = Σ borrows - Σ repays - Σ debtReductions + Σ interestEarned
    */
   getTotalBorrowAt(pairAddress: string, timestamp: number): bigint {
@@ -1125,5 +1151,258 @@ export class DatabaseClient {
 
     // Ensure non-negative
     return totalBorrow > 0n ? totalBorrow : 0n;
+  }
+
+  // ===========================================================================
+  // ARCHIVE TOTAL BORROW METHODS
+  // ===========================================================================
+
+  /**
+   * Get redemptions that don't have total_borrow_at_event populated.
+   * Used by the backfill command.
+   */
+  getRedemptionsMissingTotalBorrow(): Array<{
+    id: number;
+    pair_address: string;
+    block_number: number;
+    timestamp: number;
+  }> {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT id, pair_address, block_number, timestamp
+      FROM redemptions
+      WHERE total_borrow_at_event IS NULL
+      ORDER BY block_number ASC
+    `);
+
+    const results: Array<{
+      id: number;
+      pair_address: string;
+      block_number: number;
+      timestamp: number;
+    }> = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as {
+        id: number;
+        pair_address: string;
+        block_number: number;
+        timestamp: number;
+      };
+      results.push(row);
+    }
+    stmt.free();
+    return results;
+  }
+
+  /**
+   * Update a redemption's total_borrow_at_event value.
+   * Called after fetching totalBorrow from archive RPC.
+   */
+  updateRedemptionTotalBorrow(redemptionId: number, totalBorrow: string): void {
+    const db = this.getDb();
+    db.run(
+      `UPDATE redemptions SET total_borrow_at_event = ? WHERE id = ?`,
+      [totalBorrow, redemptionId]
+    );
+    this.save();
+  }
+
+  /**
+   * Get the archive-fetched totalBorrow for a redemption.
+   * Returns the value from the total_borrow_at_event column, or falls back
+   * to the event-reconstructed estimate if archive data is not available.
+   */
+  getArchiveTotalBorrowAt(pairAddress: string, blockNumber: number): bigint | null {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT total_borrow_at_event
+      FROM redemptions
+      WHERE pair_address = ? AND block_number = ? AND total_borrow_at_event IS NOT NULL
+      LIMIT 1
+    `);
+    stmt.bind([pairAddress.toLowerCase(), blockNumber]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as { total_borrow_at_event: string };
+      stmt.free();
+      return BigInt(row.total_borrow_at_event);
+    }
+    stmt.free();
+    return null;
+  }
+
+  /**
+   * Check if all redemptions for a pair have archive totalBorrow data.
+   */
+  hasCompleteTotalBorrowData(pairAddress: string): boolean {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT COUNT(*) as missing
+      FROM redemptions
+      WHERE pair_address = ? AND total_borrow_at_event IS NULL
+    `);
+    stmt.bind([pairAddress.toLowerCase()]);
+    stmt.step();
+    const result = stmt.getAsObject() as { missing: number };
+    stmt.free();
+    return result.missing === 0;
+  }
+
+  // ===========================================================================
+  // DAILY TOTAL BORROW SNAPSHOT METHODS
+  // ===========================================================================
+
+  /**
+   * Insert a daily totalBorrow snapshot.
+   */
+  insertTotalBorrowSnapshot(
+    pairAddress: string,
+    blockNumber: number,
+    timestamp: number,
+    totalBorrow: string
+  ): void {
+    const db = this.getDb();
+    db.run(
+      `INSERT OR REPLACE INTO pair_total_borrow
+      (pair_address, block_number, timestamp, total_borrow)
+      VALUES (?, ?, ?, ?)`,
+      [pairAddress.toLowerCase(), blockNumber, timestamp, totalBorrow]
+    );
+  }
+
+  /**
+   * Batch insert totalBorrow snapshots (call save() once at end).
+   */
+  insertTotalBorrowSnapshots(
+    snapshots: Array<{
+      pairAddress: string;
+      blockNumber: number;
+      timestamp: number;
+      totalBorrow: string;
+    }>
+  ): void {
+    const db = this.getDb();
+    for (const s of snapshots) {
+      db.run(
+        `INSERT OR REPLACE INTO pair_total_borrow
+        (pair_address, block_number, timestamp, total_borrow)
+        VALUES (?, ?, ?, ?)`,
+        [s.pairAddress.toLowerCase(), s.blockNumber, s.timestamp, s.totalBorrow]
+      );
+    }
+    this.save();
+  }
+
+  /**
+   * Get the latest totalBorrow snapshot for a pair.
+   * Used for incremental sync (resume from last snapshot date).
+   */
+  getLatestTotalBorrowSnapshot(pairAddress: string): {
+    timestamp: number;
+    block_number: number;
+    total_borrow: string;
+  } | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT timestamp, block_number, total_borrow
+      FROM pair_total_borrow
+      WHERE pair_address = ?
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `);
+    stmt.bind([pairAddress.toLowerCase()]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as {
+        timestamp: number;
+        block_number: number;
+        total_borrow: string;
+      };
+      stmt.free();
+      return row;
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  /**
+   * Get totalBorrow at a specific timestamp (closest snapshot <= timestamp).
+   * Used as denominator for emissions APY calculation.
+   */
+  getTotalBorrowSnapshotAt(pairAddress: string, timestamp: number): bigint | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT total_borrow FROM pair_total_borrow
+      WHERE pair_address = ? AND timestamp <= ?
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `);
+    stmt.bind([pairAddress.toLowerCase(), timestamp]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as { total_borrow: string };
+      stmt.free();
+      return BigInt(row.total_borrow);
+    }
+    stmt.free();
+    return undefined;
+  }
+
+  /**
+   * Get average totalBorrow over a time period for a pair.
+   * Uses time-weighted average of daily snapshots.
+   */
+  getAverageTotalBorrow(
+    pairAddress: string,
+    startTime: number,
+    endTime: number
+  ): bigint | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT timestamp, total_borrow FROM pair_total_borrow
+      WHERE pair_address = ? AND timestamp >= ? AND timestamp <= ?
+      ORDER BY timestamp ASC
+    `);
+    stmt.bind([pairAddress.toLowerCase(), startTime, endTime]);
+
+    const snapshots: Array<{ timestamp: number; totalBorrow: bigint }> = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as { timestamp: number; total_borrow: string };
+      snapshots.push({ timestamp: row.timestamp, totalBorrow: BigInt(row.total_borrow) });
+    }
+    stmt.free();
+
+    if (snapshots.length === 0) {
+      return undefined;
+    }
+
+    if (snapshots.length === 1) {
+      return snapshots[0].totalBorrow;
+    }
+
+    // Time-weighted average
+    let weightedSum = 0;
+    let totalDuration = 0;
+    for (let i = 0; i < snapshots.length; i++) {
+      const start = snapshots[i].timestamp;
+      const end = i < snapshots.length - 1 ? snapshots[i + 1].timestamp : endTime;
+      const duration = end - start;
+      weightedSum += Number(snapshots[i].totalBorrow) * duration;
+      totalDuration += duration;
+    }
+
+    return totalDuration > 0 ? BigInt(Math.floor(weightedSum / totalDuration)) : snapshots[0].totalBorrow;
+  }
+
+  /**
+   * Get snapshot count for a pair (for progress reporting).
+   */
+  getTotalBorrowSnapshotCount(pairAddress: string): number {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT COUNT(*) as count FROM pair_total_borrow WHERE pair_address = ?
+    `);
+    stmt.bind([pairAddress.toLowerCase()]);
+    stmt.step();
+    const result = stmt.getAsObject() as { count: number };
+    stmt.free();
+    return result.count;
   }
 }
