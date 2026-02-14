@@ -30,21 +30,21 @@ This tool calculates the **real APY** of this strategy by analyzing on-chain dat
 ### Real APY Formula
 
 ```
-Real APY = Leveraged Spread APY + RSUP Emissions APY - Redemption Loss Rate
+Real APY = Supply APY × Leverage + (CRV + RSUP - Borrow APY - Redemption Loss) × (Leverage - 1)
 ```
 
-Where:
-- **Leveraged Spread APY** = (Supply APY + CRV Rewards APY - Borrow APY) × Leverage
-- **RSUP Emissions APY** = RSUP token rewards (not leveraged)
-- **Redemption Loss Rate** = Annualized loss from protocol redemptions
+The intuition: you deposit 1 unit, then loop to reach `Leverage` units of collateral and `Leverage - 1` units of debt.
 
-CRV rewards are included in the spread because they are earned on the supplied collateral position, which scales with leverage. RSUP emissions are distributed per unit of debt and are not leveraged.
+- **Supply APY × Leverage** — earned on all deposited collateral (scales with full leverage)
+- **(CRV + RSUP - Borrow - Redemption) × (Leverage - 1)** — net gain/loss on the borrowed portion only
+
+At 1x (no looping), Real APY = Supply APY. Each additional loop adds the net of rewards minus costs on the borrowed unit.
 
 ### Component Breakdown
 
 #### 1. Supply APY (Base Rate)
 
-The base lending rate earned from the underlying Curve Lend pool.
+The base lending rate earned from the underlying Curve Lend pool. Scales with leverage.
 
 | Property | Description |
 |----------|-------------|
@@ -56,7 +56,7 @@ The base lending rate earned from the underlying Curve Lend pool.
 
 #### 2. Borrow APY
 
-The interest rate paid to borrow reUSD from Resupply pairs.
+The interest rate paid to borrow reUSD from Resupply pairs. Applies to `Leverage - 1` units of debt.
 
 | Property | Description |
 |----------|-------------|
@@ -68,7 +68,7 @@ The interest rate paid to borrow reUSD from Resupply pairs.
 
 #### 3. CRV Rewards APY
 
-CRV token rewards distributed by Curve to liquidity providers. These are earned on the supplied collateral position and therefore scale with leverage.
+CRV token rewards distributed by Curve to liquidity providers. Applies to `Leverage - 1` units (rewards on the additional collateral from looping).
 
 | Property | Description |
 |----------|-------------|
@@ -80,52 +80,41 @@ CRV token rewards distributed by Curve to liquidity providers. These are earned 
 
 > **Note:** DefiLlama reports the minimum unboosted CRV gauge APY. Actual APY may be higher for depositors with veCRV boost.
 
-#### 4. Spread APY
+#### 4. RSUP Emissions APY
 
-The net rate difference including CRV rewards, before leverage.
-
-```
-Spread APY = Supply APY + CRV Rewards APY - Borrow APY
-```
-
-A positive spread means the total earned from lending (base + CRV) exceeds the borrow cost.
-
-#### 5. Leveraged Spread APY
-
-The spread amplified by leverage. Default max leverage is 10x.
-
-```
-Leveraged Spread APY = Spread APY × 10
-```
-
-#### 6. RSUP Emissions APY
-
-RSUP token emissions distributed to Resupply borrowers.
+RSUP token emissions distributed to Resupply borrowers. Applies to `Leverage - 1` units of debt.
 
 | Property | Description |
 |----------|-------------|
 | Source | EmissionsController contract (RPC) for current state; Snowflake events for historical |
 | Variables | `emissionsRate`, `globalSupply`, receiver weights, pair fee shares |
 | Rate changes | `emissionsRate` changes every 52 epochs (~1 year) per the emissions schedule |
-| RSUP price | Daily history fetched from DefiLlama coins API; falls back to $0.10 default or `--rsup-price` flag |
+| RSUP price | Daily history fetched from DefiLlama coins API; always uses historical DB data (period average for `analyze-historical`, latest for `analyze-current`); falls back to $0.10 default |
 | Denominator | `totalBorrow` from daily archive RPC snapshots (see `sync-borrows`); falls back to DefiLlama TVL if unavailable |
 | Calculation | See [RSUP Emissions Calculation](#rsup-emissions-calculation) |
 
 ##### RSUP Emissions Calculation
 
-1. **Annual RSUP minted**: `globalSupply × (emissionsRate / 1e16) / 100`
-   - `globalSupply` increases over time as new RSUP is minted each epoch
-   - `emissionsRate` follows a declining schedule (Year 1: ~18.3%, Year 2: ~13.1%, ... Tail: ~2.0%)
+1. **Per-epoch RSUP minted** (on-chain formula from `EmissionsController._calcEmissionsForEpoch`):
+   ```
+   mintedPerEpoch = globalSupply × emissionsRate × epochLength / 365 days / 1e18
+   ```
+   - `globalSupply` = total RSUP ever minted (from `GovToken.globalSupply()`), increases each epoch
+   - `emissionsRate` = annual inflation rate with 1e18 precision (1e18 = 100%)
+   - `epochLength` = 604,800 seconds (1 week)
+   - Annualized: `globalSupply × emissionsRate / 1e18`
+   - Schedule (changes every 52 epochs): Year 1: 18.31%, Year 2: 13.06%, Year 3: 9.34%, Year 4: 6.48%, Year 5: 4.10%, Tail: 1.99%
 2. **Receiver distribution**: Emissions split among receivers by BPS weight (total = 10,000)
-   - Debt, Insurance, LP Incentives, Retention (weights are governance-controlled)
+   - Debt (25%), Insurance (25%), LP Incentives (50%), Retention (6.25%) — weights are governance-controlled
 3. **Debt receiver share**: Percentage of total emissions going to borrowers (varies with governance votes)
-4. **Fee-based distribution**: Each pair's share = `pairInterest / totalInterest` over trailing 30-day window
+4. **Fee-based distribution**: Each pair's share = `pairInterest / totalInterest`
+   - `analyze-historical` uses the analysis period; `analyze-current` and `emissions` use trailing 30-day window
    - Uses `AddInterest` event `interestEarned` values as proxy for protocol fees generated
 5. **APY conversion**: `(pairAnnualRSUP × rsupPrice) / pairTotalBorrow × 100`
    - Uses daily `totalBorrow()` snapshots from archive RPC (run `sync-borrows`)
    - Falls back to DefiLlama `tvlUsd` if totalBorrow data is unavailable
 
-#### 7. Redemption Loss Rate
+#### 5. Redemption Loss Rate
 
 Loss incurred when positions are redeemed by the protocol.
 
@@ -150,9 +139,9 @@ annualizedLoss = 1 - (1 - periodLoss)^(365.25 / periodDays)
 
 ##### totalBorrow Data Source
 
-`totalBorrow.amount` is fetched via archive RPC (`eth_call` at the redemption's block number). Run `sync-borrows` after syncing events to populate this data. Falls back to event-reconstructed estimate if archive data is unavailable.
+`totalBorrow.amount` is fetched via archive RPC (`eth_call` at the redemption's block number). Run `sync-borrows` after syncing events to populate this data. Falls back to nearest daily totalBorrow snapshot (up to 24h stale) if archive data is unavailable.
 
-> **Note:** The `summary` command currently **omits redemption losses** (hardcoded to 0). Only the `analyze` command includes them in the real APY calculation.
+> **Note:** The `analyze-current` command **omits redemption losses** (hardcoded to 0). Only `analyze-historical` includes them in the real APY calculation.
 
 ## Data Sources
 
@@ -166,9 +155,10 @@ Primary source for historical on-chain events.
 | `Redeemed` | Redemption events | `amount`, `collateralFreed`, `protocolFee`, `debtReduction` |
 | `Borrow` | New borrows | `borrowAmount`, `sharesAdded` |
 | `Repay` | Loan repayments | `amountToRepay`, `shares` |
-| `EmissionsRateUpdated` | Emission rate changes | `oldRate`, `newRate` |
-| `EmissionsAllocated` | RSUP distributions | `receiver`, `amount` |
-| `ReceiverWeightsSet` | Weight changes | `receivers[]`, `weights[]` |
+| `EmissionsRateUpdated` | Emission rate changes | `epoch`, `rate` |
+| `EmissionsAllocated` | RSUP distributions | `receiver`, `epoch`, `unallocated`, `amount` |
+| `ReceiverWeightsSet` | Weight changes | `receiverIds[]`, `weights[]` |
+| `ReceiverAdded` | New receiver registered | `id`, `receiver` |
 | `Transfer` (RSUP) | Token mints | `from`, `to`, `value` |
 
 ### 2. DefiLlama API
@@ -198,13 +188,13 @@ Direct contract calls for current and historical state. Requires an archive node
 | Contract | Methods | Archive Required |
 |----------|---------|-----------------|
 | EmissionsController | `emissionsRate()`, `idToReceiver()`, `getEpoch()` | No |
-| RSUP Token | `totalSupply()` | No |
+| RSUP Token (GovToken) | `totalSupply()`, `globalSupply()` | No |
 | Receivers | `name()` | No |
 | Resupply Pairs | `totalBorrow()` | Yes (historical blocks) |
 
-### 4. Etherscan API (Alternative)
+### 4. Archived Fetchers
 
-Backup source for event logs when Snowflake is unavailable.
+RPC and Etherscan-based emissions fetchers are available in `src/fetchers/archive/` as fallbacks if Snowflake is unavailable. They are significantly slower (per-block scanning vs single SQL query).
 
 ## Installation
 
@@ -226,7 +216,9 @@ cp .env.example .env
 
 ### Sync Commands
 
-#### Sync pair events from Snowflake
+#### Sync on-chain events from Snowflake
+
+Fetches pair events (AddInterest, Redeemed, Borrow, Repay), emissions events (EmissionsRateUpdated, EmissionsAllocated, ReceiverWeightsSet, ReceiverAdded), and RSUP mint events in a single query per contract type.
 
 ```bash
 # Incremental sync (from last synced block)
@@ -246,16 +238,6 @@ This also syncs RSUP token price history. To sync prices separately:
 
 ```bash
 npx ts-node src/index.ts sync-prices
-```
-
-#### Sync emissions data via RPC
-
-```bash
-# Using direct RPC (recommended)
-npx ts-node src/index.ts sync-emissions --source rpc
-
-# Using Etherscan API
-npx ts-node src/index.ts sync-emissions --source etherscan
 ```
 
 #### Sync totalBorrow snapshots via archive RPC
@@ -282,37 +264,115 @@ Incremental — re-running only fetches missing days. Concurrent — all pairs a
 
 Requires `ETH_RPC_URL` pointing to an archive node (Alchemy, Ankr, dRPC all offer free archive access).
 
+#### Sync resumption and concurrency
+
+All sync commands are safe to interrupt and re-run:
+
+| Command | Resume strategy | Concurrency | Notes |
+|---------|----------------|-------------|-------|
+| `sync` | Block-based (`BLOCK_NUMBER > lastBlock`) | N/A (single Snowflake query) | Paginated at 100k events per run; auto-rebuilds interest daily totals cache |
+| `sync-rates` | Full re-fetch (idempotent) | Sequential (200ms rate limit) | DefiLlama chart API returns full history |
+| `sync-prices` | From latest stored timestamp | N/A (single API call) | |
+| `sync-borrows` | Gap-aware (scans all missing dates) | Configurable (`--concurrency`, default 20) | Safe to interrupt mid-run; re-run fills gaps |
+
+`sync-borrows` is the only command that uses concurrent RPC calls. The others are constrained by external API rate limits or use single batch queries where concurrency doesn't apply.
+
 ### Analysis Commands
 
-#### View all pairs summary
+#### Current snapshot (`analyze-current`)
+
+Shows all pairs using latest/current data sources. Supply APY and CRV rewards use the latest DefiLlama snapshot; borrow APY uses a 30-day time-weighted average; RSUP emissions use live RPC contract state. RSUP price always comes from DB (latest synced price, or $0.10 default). Redemption losses are omitted.
 
 ```bash
-# Uses latest RSUP price from DB (falls back to $0.10 if no prices synced)
-npx ts-node src/index.ts summary
-
-# Override RSUP price
-npx ts-node src/index.ts summary --rsup-price 0.15
+npx ts-node src/index.ts analyze-current
 ```
 
 Output:
 ```
-Pair               | Supply | Borrow | Spread |   CRV |  RSUP |  Lev10x |   Total |      TVL
-------------------------------------------------------------------------------------------
-sDOLA/crvUSD       |  8.50% |  6.20% |  4.40% |  2.1% |  1.0% |   44.0% |   45.0% |   $1.8M
-sfrxUSD/crvUSD     |  5.20% |  4.10% |  2.60% |  1.5% |  1.1% |   26.0% |   27.1% |   $0.4M
+Resupply Pairs Summary (Current Rates, 10x Leverage)
+RSUP Price: $0.1957 (from DB)
+Pair               | Supply | Borrow |   CRV |  RSUP |  LevPrt |    Real |      TVL
+------------------------------------------------------------------------------------
+sDOLA/crvUSD       |  8.50% |  6.20% |  2.1% |  1.0% |   -3.1% |   57.1% |   $1.8M
 ...
+
+Formula: Real = Supply * 10 + LevPrt * 9
+LevPrt = CRV + RSUP - Borrow - Redemption (net gain on borrowed portion)
 ```
 
-#### Analyze specific pair
+#### Historical analysis (`analyze-historical`)
+
+Calculates real return for a specific pair over an arbitrary historical period. Uses **only time-series DB data** (no live RPC calls). All components are period averages: supply APY, CRV rewards, borrow APY, RSUP emissions (time-weighted emission rate, period fee shares, average RSUP price), and redemption losses (multiplicative compounding).
 
 ```bash
-npx ts-node src/index.ts analyze \
+npx ts-node src/index.ts analyze-historical \
   --pair 0x27AB448a75d548ECfF73f8b4F36fCc9496768797 \
   --from 2025-01-01 \
   --to 2025-01-31
 ```
 
+#### Time series analysis (`analyze-timeseries`)
+
+Calculates historical returns over fixed-width windows in a single process. Much faster than running multiple `analyze-historical` invocations because it amortizes ts-node startup and database initialization across all windows.
+
+```bash
+# Weekly windows over 1 year
+npx ts-node src/index.ts analyze-timeseries \
+  --pair 0x27AB448a75d548ECfF73f8b4F36fCc9496768797 \
+  --from 2025-02-13 \
+  --to 2026-02-13 \
+  --window 7
+
+# Monthly windows (default)
+npx ts-node src/index.ts analyze-timeseries \
+  --pair 0xC5184cccf85b81EDdc661330acb3E41bd89F34A1 \
+  --from 2025-06-01 \
+  --to 2025-12-01 \
+  --window 30
+```
+
+| Option | Required | Default | Description |
+|--------|----------|---------|-------------|
+| `--pair <address>` | Yes | — | Pair contract address |
+| `--from <date>` | Yes | — | Start date (YYYY-MM-DD) |
+| `--to <date>` | Yes | — | End date (YYYY-MM-DD) |
+| `--window <days>` | No | 30 | Window size in days (minimum 7) |
+| `--output <path>` | No | Auto | CSV output path (default: `results/timeseries-{pair}-{window}d-{from}-to-{to}.csv`) |
+| `--no-csv` | No | — | Skip CSV file output, print table only |
+
+Output: compact table printed to stdout, plus a CSV file written to `results/` by default. The CSV contains full-precision values for all APY components, context columns (totalBorrow, TVL, RSUP price, fee share), and data quality metrics.
+
+Performance: ~1-3ms per window (after initial startup), so 52 weekly windows complete in well under a second of compute time.
+
+#### Visualize time series (`visualize`)
+
+Generates an interactive HTML report from CSV time series data. Each pair gets a Chart.js line chart with all APY components and a data table underneath with two-decimal precision.
+
+```bash
+# Single pair
+npx ts-node src/index.ts visualize \
+  --csv results/timeseries-sfrxusd-crvusd-7d-2025-02-13-to-2026-02-13.csv \
+  --open
+
+# Multiple pairs
+npx ts-node src/index.ts visualize \
+  --csv results/timeseries-*.csv \
+  --output results/report.html \
+  --open
+```
+
+| Option | Required | Default | Description |
+|--------|----------|---------|-------------|
+| `--csv <paths...>` | Yes | — | One or more CSV file paths |
+| `--output <path>` | No | Auto | Output HTML path (default: `results/visualization-{date}.html`) |
+| `--leverage <number>` | No | — | Override leverage (recomputes Real APY from components) |
+| `--open` | No | — | Open the HTML file in the default browser |
+
+Output: self-contained HTML file with Chart.js loaded from CDN. Charts show Supply (blue), CRV (green), RSUP (purple), Borrow (red), Redemption (orange), LevPrt (gray dashed), and Real APY (blue bold) over time.
+
 #### View current emissions state
+
+**Important:** Run this command at least once before using `analyze-historical` or `analyze-timeseries`. It seeds the emission rate and receiver metadata (debt, insurance, etc.) into the database, which the historical analysis commands depend on. Without this, RSUP emissions APY will be 0% in historical analysis.
 
 ```bash
 # Uses latest RSUP price from DB (falls back to $0.10 if no prices synced)
@@ -340,6 +400,14 @@ Weekly Emissions: 47,538 RSUP
 
 ### Utility Commands
 
+#### Rebuild analysis cache
+
+Rebuilds the pre-aggregated daily interest totals table used by `analyze-historical`. This is done automatically after `sync`, but can be run manually for existing databases or after a schema upgrade.
+
+```bash
+npx ts-node src/index.ts rebuild-cache
+```
+
 #### List tracked pairs
 
 ```bash
@@ -362,12 +430,11 @@ SNOWFLAKE_ACCOUNT=your_account
 SNOWFLAKE_USERNAME=your_username
 SNOWFLAKE_PASSWORD=your_password
 SNOWFLAKE_DATABASE=flipside_database
+SNOWFLAKE_WAREHOUSE=COMPUTE_WH
+SNOWFLAKE_SCHEMA=CORE
 
-# Required for RPC-based emissions
+# Required for emissions command and sync-borrows
 ETH_RPC_URL=https://eth-mainnet.g.alchemy.com/v2/your-api-key
-
-# Optional: Etherscan API (alternative to Snowflake)
-ETHERSCAN_API_KEY=your_api_key
 
 # Optional: Database path (default: ./data/resupply.db)
 DATABASE_PATH=./data/resupply.db
@@ -396,14 +463,19 @@ The tool uses SQLite to store synced data. Key tables:
 | Table | Description |
 |-------|-------------|
 | `interest_rates` | Per-block interest rate snapshots |
-| `redemptions` | Redemption events with fees |
+| `redemptions` | Redemption events with fees and `total_borrow_at_event` (archive RPC backfill) |
 | `underlying_rates` | DefiLlama pool rates (daily) |
 | `borrow_events` | Borrow and repay events |
-| `emission_rates` | RSUP emission rate history |
+| `emission_rates` | RSUP emission rate history (from `EmissionsRateUpdated` events) |
 | `receiver_weights` | Historical receiver weight changes |
-| `rsup_supply` | RSUP mint events and cumulative supply |
+| `receiver_metadata` | Receiver addresses mapped to types (debt, insurance, incentives, retention) |
+| `emissions_allocated` | RSUP distribution events per receiver |
+| `rsup_supply` | RSUP mint events and cumulative `globalSupply` |
+| `rsup_prices` | RSUP token price history (DefiLlama) |
 | `pair_total_borrow` | Daily totalBorrow snapshots per pair (archive RPC) |
-| `sync_state` | Last synced block per contract |
+| `pool_mapping` | DefiLlama pool IDs mapped to Resupply pair addresses |
+| `interest_daily_totals` | Pre-aggregated daily interest totals per pair (materialized cache for fast fee-share queries) |
+| `sync_state` | Last synced block per pair/contract |
 
 ## Known Limitations
 
@@ -411,14 +483,16 @@ The tool uses SQLite to store synced data. Key tables:
 |------|-----------|
 | **Averaging inconsistency** | Borrow APY uses time-weighted average; Supply APY and CRV Rewards use simple arithmetic mean |
 | **Leverage** | Fixed at 10x for all pairs, not configurable per-pair |
-| **RSUP not leveraged** | RSUP emissions APY is added directly, not multiplied by leverage (distributed per unit of debt) |
-| **RSUP price** | Fetched daily from DefiLlama; `analyze` uses price at period midpoint, `summary` uses latest; `--rsup-price` overrides |
-| **Emissions denominator** | Uses DefiLlama TVL (supply-side) as fallback; `totalBorrow` (debt-side) is more accurate since RSUP is distributed per unit of debt. Run `sync-borrows` to populate daily totalBorrow snapshots |
-| **Fee share window** | Always uses trailing 30-day window regardless of the `--from`/`--to` analysis period |
-| **Summary vs Analyze** | `summary` omits redemption loss rate (hardcoded to 0); only `analyze` includes it |
-| **Redemption totalBorrow fallback** | If `sync-borrows` hasn't been run, falls back to event-reconstructed totalBorrow estimate (less accurate) |
-| **RSUP supply in historical calc** | Uses supply at period end, not time-weighted average across the period |
+| **RSUP price** | Fetched daily from DefiLlama; `analyze-historical` uses average price over the period, `analyze-current` uses latest from DB; falls back to $0.10 default if no price data |
+| **Emissions denominator fallback** | `analyze-historical`: totalBorrow snapshots → historical TVL from `underlying_rates` → 0 with warning. `analyze-current` and `emissions`: totalBorrow snapshots → current DefiLlama TVL |
+| **Fee share window** | `analyze-historical` uses fee shares from the analysis period. `analyze-current` and `emissions` use trailing 30-day window from now |
+| **analyze-current vs analyze-historical** | `analyze-current` omits redemption losses (hardcoded to 0) and uses current/latest data sources. `analyze-historical` uses only time-series DB data (no RPC) |
+| **Redemption totalBorrow fallback** | If `sync-borrows --redemptions-only` hasn't been run, falls back to nearest daily totalBorrow snapshot (up to 24h stale) |
+| **RSUP supply in historical calc** | Uses `globalSupply` at period end, not time-weighted average across the period |
+| **RSUP supply dual entries** | The `rsup_supply` table has 2 entries per timestamp (actual mint + OFT cross-chain sync). Queries select the lower track which matches on-chain `globalSupply` |
 | **Receiver weights in historical calc** | Sampled at period midpoint, not time-weighted |
+| **Emissions rate query** | `getEmissionRates(start, end)` includes the most recent rate *before* the period start to capture rates set at deployment. If `emission_rates` is empty, falls back to live RPC call (returns 0 if RPC unavailable) |
+| **Emissions seeding** | `emissions` command must be run once (requires `ETH_RPC_URL`) to seed the initial emission rate and receiver metadata into the DB. Without this, historical analysis reports 0% RSUP emissions APY. Re-run after governance changes to receiver weights/types |
 
 ## License
 

@@ -52,10 +52,18 @@ export class RPCPairFetcher {
    * Fetch totalBorrow.amount for a pair at a specific block number.
    * Requires an archive node.
    */
-  async getTotalBorrowAtBlock(pairAddress: string, blockNumber: number): Promise<bigint> {
+  async getTotalBorrowAtBlock(pairAddress: string, blockNumber: number): Promise<bigint | null> {
     const pair = new ethers.Contract(pairAddress, PAIR_ABI, this.provider);
-    const [amount] = await pair.totalBorrow({ blockTag: blockNumber });
-    return BigInt(amount);
+    try {
+      const [amount] = await pair.totalBorrow({ blockTag: blockNumber });
+      return BigInt(amount);
+    } catch (error: any) {
+      if (error.code === 'BAD_DATA' && error.value === '0x') {
+        // Contract not deployed at this block
+        return null;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -100,7 +108,9 @@ export class RPCPairFetcher {
           redemption.block_number
         );
 
-        if (totalBorrow > 0n) {
+        if (totalBorrow === null) {
+          skipped++;
+        } else if (totalBorrow > 0n) {
           this.db.updateRedemptionTotalBorrow(redemption.id, totalBorrow.toString());
           updated++;
         } else {
@@ -171,37 +181,24 @@ export class RPCPairFetcher {
     for (const [, pairConfig] of Object.entries(PAIRS)) {
       const pairAddress = pairConfig.address.toLowerCase();
 
-      // Find where to resume from
-      const latestSnapshot = this.db.getLatestTotalBorrowSnapshot(pairAddress);
-      let startTimestamp: number;
-
-      if (latestSnapshot) {
-        // Resume from day after latest snapshot
-        startTimestamp = latestSnapshot.timestamp + DAY_SECONDS;
-      } else {
-        // Find earliest event for this pair to determine start date
-        const rates = this.db.getInterestRates(pairAddress);
-        if (rates.length > 0) {
-          // Start from the day of the first event
-          const firstEventTs = rates[0].timestamp;
-          startTimestamp = firstEventTs - (firstEventTs % DAY_SECONDS); // Floor to day
-        } else {
-          console.log(`  ${pairConfig.name}: No events found, skipping`);
-          continue;
-        }
+      // Find earliest event for this pair to determine start date
+      const rates = this.db.getInterestRates(pairAddress);
+      if (rates.length === 0) {
+        console.log(`  ${pairConfig.name}: No events found, skipping`);
+        continue;
       }
+      const firstEventTs = rates[0].timestamp;
+      const startTimestamp = firstEventTs - (firstEventTs % DAY_SECONDS); // Floor to day
 
       // Generate daily targets up to yesterday (today is incomplete)
       const yesterdayTimestamp = currentTimestamp - (currentTimestamp % DAY_SECONDS) - DAY_SECONDS;
 
-      if (startTimestamp > yesterdayTimestamp) {
-        const existingCount = this.db.getTotalBorrowSnapshotCount(pairAddress);
-        console.log(`  ${pairConfig.name}: Up to date (${existingCount} snapshots)`);
-        continue;
-      }
+      // Get all existing snapshot timestamps for gap-aware sync
+      const existingTimestamps = this.db.getExistingTotalBorrowTimestamps(pairAddress);
 
       let count = 0;
       for (let ts = startTimestamp; ts <= yesterdayTimestamp; ts += DAY_SECONDS) {
+        if (existingTimestamps.has(ts)) continue; // Skip dates already in DB
         const estimatedBlock = this.estimateBlockForTimestamp(ts, currentBlock, currentTimestamp);
         allWork.push({
           pairAddress,
@@ -212,7 +209,11 @@ export class RPCPairFetcher {
         count++;
       }
 
-      console.log(`  ${pairConfig.name}: ${count} days to fetch`);
+      if (count === 0) {
+        console.log(`  ${pairConfig.name}: Up to date (${existingTimestamps.size} snapshots)`);
+      } else {
+        console.log(`  ${pairConfig.name}: ${count} days to fetch (${existingTimestamps.size} existing)`);
+      }
     }
 
     if (allWork.length === 0) {
@@ -248,16 +249,21 @@ export class RPCPairFetcher {
           work.estimatedBlock
         );
 
+        totalDone++;
+        const pairProgress = progress.get(work.pairAddress)!;
+        pairProgress.done++;
+
+        if (totalBorrow === null) {
+          // Contract not deployed at this block, skip silently
+          return;
+        }
+
         batch.push({
           pairAddress: work.pairAddress,
           blockNumber: work.estimatedBlock,
           timestamp: work.targetTimestamp,
           totalBorrow: totalBorrow.toString(),
         });
-
-        totalDone++;
-        const pairProgress = progress.get(work.pairAddress)!;
-        pairProgress.done++;
 
         // Log monthly progress
         const date = new Date(work.targetTimestamp * 1000);
@@ -282,14 +288,16 @@ export class RPCPairFetcher {
       } catch (error: any) {
         totalFailed++;
         totalDone++;
+        const pairProgress = progress.get(work.pairAddress)!;
+        pairProgress.done++;
         const msg = error.message || String(error);
         if (msg.includes('missing trie node') || msg.includes('archive')) {
-          // Only log first archive failure per pair
-          const pairProgress = progress.get(work.pairAddress)!;
-          if (pairProgress.done === 0) {
+          if (pairProgress.done === 1) {
             console.error(`  ${work.pairName}: Archive data not available at block ${work.estimatedBlock}`);
           }
-          pairProgress.done++;
+        } else {
+          const date = new Date(work.targetTimestamp * 1000).toISOString().split('T')[0];
+          console.error(`  ${work.pairName} ${date} block ${work.estimatedBlock}: ${msg}`);
         }
       }
     });

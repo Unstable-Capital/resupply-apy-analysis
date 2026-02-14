@@ -95,12 +95,12 @@ export const PAIR_EVENT_SIGNATURES = {
 
 export const EMISSIONS_EVENT_SIGNATURES = {
   EmissionsRateUpdated: 'EmissionsRateUpdated(uint256,uint256)',
-  EmissionsScheduleSet: 'EmissionsScheduleSet(uint256[],uint256)',
-  ReceiverWeightsSet: 'ReceiverWeightsSet(address[],uint256[])',
-  ReceiverAdded: 'ReceiverAdded(address,uint256)',
-  ReceiverActivated: 'ReceiverActivated(address)',
-  ReceiverDeactivated: 'ReceiverDeactivated(address)',
-  EmissionsAllocated: 'EmissionsAllocated(address,uint256)',
+  EmissionsScheduleSet: 'EmissionsScheduleSet(uint256[],uint256,uint256)',
+  ReceiverWeightsSet: 'ReceiverWeightsSet(uint256[],uint256[])',
+  ReceiverAdded: 'ReceiverAdded(uint256,address)',
+  ReceiverActivated: 'ReceiverActivated(uint256)',
+  ReceiverDeactivated: 'ReceiverDeactivated(uint256)',
+  EmissionsAllocated: 'EmissionsAllocated(address,uint256,bool,uint256)',
 };
 
 // =============================================================================
@@ -150,13 +150,13 @@ export const EVENT_ABIS = {
   Borrow: ['event Borrow(address indexed borrower, address indexed receiver, uint256 borrowAmount, uint256 sharesAdded)'],
   Repay: ['event Repay(address indexed payer, address indexed borrower, uint256 amountToRepay, uint256 shares)'],
   // Emissions events
-  EmissionsRateUpdated: ['event EmissionsRateUpdated(uint256 oldRate, uint256 newRate)'],
-  EmissionsScheduleSet: ['event EmissionsScheduleSet(uint256[] schedule, uint256 epochsPer)'],
-  ReceiverWeightsSet: ['event ReceiverWeightsSet(address[] receivers, uint256[] weights)'],
-  ReceiverAdded: ['event ReceiverAdded(address indexed receiver, uint256 weight)'],
-  ReceiverActivated: ['event ReceiverActivated(address indexed receiver)'],
-  ReceiverDeactivated: ['event ReceiverDeactivated(address indexed receiver)'],
-  EmissionsAllocated: ['event EmissionsAllocated(address indexed receiver, uint256 amount)'],
+  EmissionsRateUpdated: ['event EmissionsRateUpdated(uint256 indexed epoch, uint256 rate)'],
+  EmissionsScheduleSet: ['event EmissionsScheduleSet(uint256[] rates, uint256 epochsPer, uint256 tailRate)'],
+  ReceiverWeightsSet: ['event ReceiverWeightsSet(uint256[] receiverIds, uint256[] weights)'],
+  ReceiverAdded: ['event ReceiverAdded(uint256 indexed id, address indexed receiver)'],
+  ReceiverActivated: ['event ReceiverActivated(uint256 indexed id)'],
+  ReceiverDeactivated: ['event ReceiverDeactivated(uint256 indexed id)'],
+  EmissionsAllocated: ['event EmissionsAllocated(address indexed receiver, uint256 indexed epoch, bool indexed unallocated, uint256 amount)'],
   // RSUP token events
   Transfer: ['event Transfer(address indexed from, address indexed to, uint256 value)'],
 };

@@ -9,11 +9,13 @@ import * as dotenv from 'dotenv';
 import { DatabaseClient } from './db/client';
 import { createSnowflakeFetcherFromEnv } from './fetchers/snowflake';
 import { DefiLlamaFetcher } from './fetchers/defillama';
-import { createEtherscanFetcherFromEnv } from './fetchers/etherscan';
-import { createRPCEmissionsFetcherFromEnv, RPCEmissionsFetcher } from './fetchers/rpc-emissions';
+// Archived: etherscan.ts, rpc-emissions.ts → src/fetchers/archive/
 import { RSUPPriceFetcher } from './fetchers/rsup-price';
 import { RealReturnAnalyzer } from './analysis/real-return';
 import { PAIRS, PROTOCOL_CONTRACTS } from './config/contracts';
+import { serializeResultsToCSV, getDefaultCSVPath, parseCSV } from './output/csv';
+import { generateHTMLReport } from './output/html-report';
+import * as fs from 'fs';
 
 // Load environment variables
 dotenv.config();
@@ -62,8 +64,16 @@ program
       console.log(`Emissions Events:`);
       console.log(`  - Rate Updates: ${result.emissionsEvents.rateUpdates}`);
       console.log(`  - Allocations: ${result.emissionsEvents.allocations}`);
+      console.log(`  - Weight Updates: ${result.emissionsEvents.weightUpdates}`);
       console.log(`RSUP Mints: ${result.rsupMints}`);
       console.log(`Last Block: ${result.lastBlock}`);
+
+      // Rebuild pre-aggregated daily interest totals for fast analysis queries
+      if (result.pairEvents.interest > 0) {
+        console.log('\nRebuilding interest daily totals cache...');
+        db.rebuildInterestDailyTotals();
+        console.log('Done.');
+      }
 
       await fetcher.close();
     } catch (error) {
@@ -134,72 +144,6 @@ program
       }
     } catch (error) {
       console.error('Price sync failed:', error);
-      process.exit(1);
-    } finally {
-      db.close();
-    }
-  });
-
-// Sync emissions via Etherscan API
-program
-  .command('sync-emissions')
-  .description('Sync emissions events via Etherscan API (alternative to Snowflake)')
-  .option('--source <source>', 'Data source: etherscan or rpc', 'etherscan')
-  .action(async (options) => {
-    const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
-    const db = new DatabaseClient(dbPath);
-
-    try {
-      await db.init();
-
-      if (options.source === 'rpc') {
-        if (!process.env.ETH_RPC_URL) {
-          console.error('Error: ETH_RPC_URL not set in environment');
-          console.error('Set it in .env or export ETH_RPC_URL=<your-rpc-url>');
-          process.exit(1);
-        }
-
-        const fetcher = createRPCEmissionsFetcherFromEnv(db);
-
-        // First, get current state
-        console.log('Fetching current emissions state from contract...\n');
-        const state = await fetcher.getCurrentState();
-        console.log(RPCEmissionsFetcher.formatState(state));
-
-        // Get RSUP supply
-        const supply = await fetcher.getRSUPSupply();
-        console.log(`\nRSUP Total Supply: ${(Number(supply) / 1e18).toLocaleString()} RSUP`);
-
-        // Sync historical events
-        console.log('\n=== Syncing Historical Events ===');
-        const emissionsResult = await fetcher.syncEmissionsEvents();
-        const weightsResult = await fetcher.syncReceiverWeights();
-        const mintsResult = await fetcher.syncRSUPMints();
-
-        console.log('\nSync complete:');
-        console.log(`  EmissionsRateUpdated: ${emissionsResult.rateUpdates}`);
-        console.log(`  EmissionsAllocated: ${emissionsResult.allocations}`);
-        console.log(`  ReceiverWeightsSet: ${weightsResult.weightUpdates}`);
-        console.log(`  RSUP Mints: ${mintsResult.mints}`);
-        console.log(`  Last Block: ${Math.max(emissionsResult.lastBlock, weightsResult.lastBlock, mintsResult.lastBlock)}`);
-      } else {
-        if (!process.env.ETHERSCAN_API_KEY) {
-          console.error('Error: ETHERSCAN_API_KEY not set in environment');
-          console.error('Get a free API key at: https://etherscan.io/myapikey');
-          process.exit(1);
-        }
-
-        const fetcher = createEtherscanFetcherFromEnv(db);
-        const result = await fetcher.syncAll();
-
-        console.log('\nSync complete:');
-        console.log(`  EmissionsRateUpdated: ${result.rateUpdates}`);
-        console.log(`  EmissionsAllocated: ${result.allocations}`);
-        console.log(`  RSUP Mints: ${result.mints}`);
-        console.log(`  Last Block: ${result.lastBlock}`);
-      }
-    } catch (error) {
-      console.error('Emissions sync failed:', error);
       process.exit(1);
     } finally {
       db.close();
@@ -298,18 +242,29 @@ program
       }
       console.log(`\nUsing RSUP price: $${rsupPrice.toFixed(4)}`);
 
-      // Get pair TVLs
+      // Resolve denominator for each pair: prefer totalBorrow (debt-side) over TVL (supply-side)
       const defiLlama = new DefiLlamaFetcher(db);
-      const pairTVLs = new Map<string, number>();
+      const pairDenominators = new Map<string, number>();
+      const now = Math.floor(Date.now() / 1000);
+      const thirtyDaysAgo = now - 30 * 86400;
       for (const [, pairConfig] of Object.entries(PAIRS)) {
         const pairAddress = pairConfig.address.toLowerCase();
+
+        // Try average totalBorrow from daily snapshots (last 30 days)
+        const avgTotalBorrow = db.getAverageTotalBorrow(pairAddress, thirtyDaysAgo, now);
+        if (avgTotalBorrow !== undefined && avgTotalBorrow > 0n) {
+          pairDenominators.set(pairAddress, Number(avgTotalBorrow) / 1e18);
+          continue;
+        }
+
+        // Fall back to DefiLlama TVL
         const currentAPY = await defiLlama.getCurrentAPY(pairAddress);
         if (currentAPY?.tvlUsd) {
-          pairTVLs.set(pairAddress, currentAPY.tvlUsd);
+          pairDenominators.set(pairAddress, currentAPY.tvlUsd);
         }
       }
 
-      const pairEmissions = await calculator.calculatePairEmissionsAPY(rsupPrice, pairTVLs);
+      const pairEmissions = await calculator.calculatePairEmissionsAPY(rsupPrice, pairDenominators);
       console.log(EmissionsCalculator.formatPairEmissions(pairEmissions, rsupPrice));
     } catch (error) {
       console.error('Failed to fetch emissions state:', error);
@@ -319,10 +274,10 @@ program
     }
   });
 
-// Analyze returns for a specific pair
+// Historical analysis for a specific pair (uses only time-series DB data)
 program
-  .command('analyze')
-  .description('Calculate real returns for a specific pair')
+  .command('analyze-historical')
+  .description('Calculate historical real returns for a specific pair (DB only, no RPC)')
   .requiredOption('--pair <address>', 'Pair address')
   .requiredOption('--from <date>', 'Start date (YYYY-MM-DD)')
   .requiredOption('--to <date>', 'End date (YYYY-MM-DD)')
@@ -342,7 +297,7 @@ program
         process.exit(1);
       }
 
-      const result = await analyzer.calculateRealReturn(
+      const result = await analyzer.calculateHistoricalReturn(
         options.pair,
         startDate,
         endDate
@@ -361,11 +316,16 @@ program
     }
   });
 
-// Show summary of all pairs
+// Time series analysis: loop over fixed windows in a single process
 program
-  .command('summary')
-  .description('Show summary of all pairs with rewards APY')
-  .option('--rsup-price <price>', 'RSUP price in USD (overrides DB price)')
+  .command('analyze-timeseries')
+  .description('Calculate historical returns over fixed-width windows (single process, fast)')
+  .requiredOption('--pair <address>', 'Pair address')
+  .requiredOption('--from <date>', 'Start date (YYYY-MM-DD)')
+  .requiredOption('--to <date>', 'End date (YYYY-MM-DD)')
+  .option('--window <days>', 'Window size in days (minimum 7)', '30')
+  .option('--output <path>', 'Output CSV file path (default: auto-generated in results/)')
+  .option('--no-csv', 'Skip CSV output, print table only')
   .action(async (options) => {
     const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
     const db = new DatabaseClient(dbPath);
@@ -374,18 +334,111 @@ program
       await db.init();
       const analyzer = new RealReturnAnalyzer(db);
 
-      // Override RSUP price if explicitly provided via flag
-      if (options.rsupPrice) {
-        const rsupPrice = parseFloat(options.rsupPrice);
-        if (!isNaN(rsupPrice) && rsupPrice > 0) {
-          analyzer.setRSUPPrice(rsupPrice);
-        }
+      const totalStart = new Date(options.from);
+      const totalEnd = new Date(options.to);
+      const windowDays = Math.max(7, parseInt(options.window) || 30);
+
+      if (isNaN(totalStart.getTime()) || isNaN(totalEnd.getTime())) {
+        console.error('Invalid date format. Use YYYY-MM-DD');
+        process.exit(1);
       }
 
-      const summaries = await analyzer.getSummary();
-      console.log(RealReturnAnalyzer.formatSummaryTable(summaries, analyzer.getRSUPPrice()));
+      if (totalEnd <= totalStart) {
+        console.error('End date must be after start date');
+        process.exit(1);
+      }
+
+      // Slice period into non-overlapping windows
+      const windowMs = windowDays * 24 * 60 * 60 * 1000;
+      const results: import('./types').RealReturnResult[] = [];
+      let windowStart = totalStart;
+
+      const t0 = Date.now();
+
+      while (windowStart < totalEnd) {
+        let windowEnd = new Date(windowStart.getTime() + windowMs);
+        if (windowEnd > totalEnd) windowEnd = totalEnd;
+
+        // Skip windows smaller than 7 days (except if it's the only window)
+        const daySpan = (windowEnd.getTime() - windowStart.getTime()) / (24 * 60 * 60 * 1000);
+        if (daySpan < 7 && results.length > 0) break;
+
+        const result = await analyzer.calculateHistoricalReturn(
+          options.pair,
+          windowStart,
+          windowEnd
+        );
+
+        if (result) {
+          results.push(result);
+        }
+
+        windowStart = windowEnd;
+      }
+
+      const elapsed = Date.now() - t0;
+
+      if (results.length > 0) {
+        console.log(RealReturnAnalyzer.formatTimeSeries(results));
+        console.log(`Completed ${results.length} windows in ${elapsed}ms (${(elapsed / results.length).toFixed(0)}ms/window)`);
+
+        // Write CSV unless --no-csv
+        if (options.csv !== false) {
+          const csvPath = options.output
+            || getDefaultCSVPath(results[0].pairName, windowDays, options.from, options.to);
+          fs.mkdirSync('results', { recursive: true });
+          fs.writeFileSync(csvPath, serializeResultsToCSV(results));
+          console.error(`CSV written to: ${csvPath}`);
+        }
+      } else {
+        console.log('No data available for the specified pair and period');
+      }
+    } catch (error) {
+      console.error('Analysis failed:', error);
+      process.exit(1);
+    } finally {
+      db.close();
+    }
+  });
+
+// Current snapshot summary of all pairs (uses latest/current data)
+program
+  .command('analyze-current')
+  .description('Show current snapshot summary of all pairs with rewards APY')
+  .action(async () => {
+    const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
+    const db = new DatabaseClient(dbPath);
+
+    try {
+      await db.init();
+      const analyzer = new RealReturnAnalyzer(db);
+
+      const summaries = await analyzer.getCurrentSummary();
+      const latestPrice = db.getLatestRSUPPrice();
+      console.log(RealReturnAnalyzer.formatSummaryTable(summaries, latestPrice?.price_usd));
     } catch (error) {
       console.error('Summary failed:', error);
+      process.exit(1);
+    } finally {
+      db.close();
+    }
+  });
+
+// Rebuild pre-aggregated caches
+program
+  .command('rebuild-cache')
+  .description('Rebuild pre-aggregated interest daily totals cache for fast analysis queries')
+  .action(async () => {
+    const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
+    const db = new DatabaseClient(dbPath);
+
+    try {
+      await db.init();
+      console.log('Rebuilding interest daily totals cache...');
+      db.rebuildInterestDailyTotals();
+      console.log('Done.');
+    } catch (error) {
+      console.error('Rebuild failed:', error);
       process.exit(1);
     } finally {
       db.close();
@@ -479,6 +532,52 @@ program
       console.log('\n');
     } finally {
       db.close();
+    }
+  });
+
+// Generate interactive HTML visualization from CSV time series data
+program
+  .command('visualize')
+  .description('Generate interactive HTML visualization from CSV time series data')
+  .requiredOption('--csv <paths...>', 'One or more CSV file paths')
+  .option('--output <path>', 'Output HTML file path (default: results/visualization-{date}.html)')
+  .option('--open', 'Open the HTML file in the default browser')
+  .option('--leverage <number>', 'Override leverage (recomputes Real APY from components)')
+  .action(async (options) => {
+    const leverageOverride = options.leverage ? parseFloat(options.leverage) : undefined;
+
+    const datasets = (options.csv as string[]).map((csvPath: string) => {
+      const content = fs.readFileSync(csvPath, 'utf-8');
+      const results = parseCSV(content);
+      if (results.length === 0) {
+        console.error(`Warning: No data in ${csvPath}`);
+        return null;
+      }
+      // Recompute realAPY if leverage is overridden
+      if (leverageOverride !== undefined) {
+        for (const r of results) {
+          r.maxLeverage = leverageOverride;
+          r.realAPY = r.supplyAPY * leverageOverride + r.leveragedPortionAPY * (leverageOverride - 1);
+        }
+      }
+      return { pairName: results[0].pairName, results };
+    }).filter((d): d is { pairName: string; results: import('./types').RealReturnResult[] } => d !== null);
+
+    if (datasets.length === 0) {
+      console.error('No valid data found in provided CSV files');
+      process.exit(1);
+    }
+
+    const html = generateHTMLReport(datasets);
+    const outputPath = options.output
+      || `results/visualization-${new Date().toISOString().split('T')[0]}.html`;
+    fs.mkdirSync('results', { recursive: true });
+    fs.writeFileSync(outputPath, html);
+    console.log(`Visualization written to: ${outputPath}`);
+
+    if (options.open) {
+      const { exec } = require('child_process');
+      exec(`open "${outputPath}"`);
     }
   });
 

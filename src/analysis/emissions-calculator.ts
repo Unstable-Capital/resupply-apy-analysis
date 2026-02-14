@@ -179,6 +179,21 @@ export class EmissionsCalculator {
       debtReceiverShare,
     };
 
+    // Seed emission rate into DB if no rate changes have been recorded.
+    // This makes the rate available for purely DB-based historical analysis.
+    const existingRates = this.db.getEmissionRates();
+    if (existingRates.length === 0) {
+      const now = Math.floor(Date.now() / 1000);
+      this.db.insertEmissionRates([{
+        blockNumber: 0,
+        timestamp: 0, // epoch 0 = deployment time
+        txHash: 'seed-from-rpc',
+        oldRate: BigInt(0), // epoch field (unused for seed)
+        newRate: BigInt(emissionsRate.toString()),
+      }]);
+      console.log(`  Seeded initial emission rate into DB: ${rateAnnual.toFixed(2)}% annual`);
+    }
+
     return this.emissionsData;
   }
 
@@ -213,11 +228,13 @@ export class EmissionsCalculator {
   /**
    * Calculate emissions APY for each pair
    * @param rsupPrice RSUP price in USD
-   * @param pairTVLs Map of pair address to TVL in USD
+   * @param pairDenominators Map of pair address to denominator value in USD
+   *   Prefer totalBorrow (debt-side, from archive RPC) over TVL (supply-side, from DefiLlama)
+   *   since RSUP emissions are distributed per unit of debt.
    */
   async calculatePairEmissionsAPY(
     rsupPrice: number,
-    pairTVLs: Map<string, number>
+    pairDenominators: Map<string, number>
   ): Promise<PairEmissionsAPY[]> {
     if (!this.emissionsData) {
       await this.fetchEmissionsData();
@@ -234,14 +251,14 @@ export class EmissionsCalculator {
 
     for (const [, pairConfig] of Object.entries(PAIRS)) {
       const pairAddress = pairConfig.address.toLowerCase();
-      const tvl = pairTVLs.get(pairAddress) || 0;
+      const denominator = pairDenominators.get(pairAddress) || 0;
       const feeShare = feeShares.get(pairAddress) || 0;
 
       // Pair's share of debt receiver emissions
       const weeklyRSUP = debtReceiverWeeklyRSUP * (feeShare / 100);
       const annualRSUP = debtReceiverAnnualRSUP * (feeShare / 100);
       const annualValue = annualRSUP * rsupPrice;
-      const emissionsAPY = tvl > 0 ? (annualValue / tvl) * 100 : 0;
+      const emissionsAPY = denominator > 0 ? (annualValue / denominator) * 100 : 0;
 
       results.push({
         pairAddress,
@@ -269,20 +286,19 @@ export class EmissionsCalculator {
    * @param pairAddress The pair address
    * @param timestamp Unix timestamp
    * @param rsupPrice RSUP price in USD
-   * @param pairTVL Pair TVL in USD at that time
+   * @param pairDenominator Denominator in USD (totalBorrow preferred, TVL fallback)
    * @param feeShare Pair's fee share percentage at that time
    */
   calculateHistoricalEmissionsAPY(
     pairAddress: string,
     timestamp: number,
     rsupPrice: number,
-    pairTVL: number,
+    pairDenominator: number,
     feeShare: number
   ): number {
     // Get receiver weights at that timestamp
     const weightsAt = this.db.getReceiverWeightsAt(timestamp);
     if (weightsAt.size === 0) {
-      // No weight data, use current weights
       return 0;
     }
 
@@ -290,13 +306,13 @@ export class EmissionsCalculator {
     const supplyAt = this.db.getRSUPSupplyAt(timestamp);
     const rsupSupply = supplyAt ? Number(supplyAt.cumulative_supply) / 1e18 : 0;
 
-    // Get emission rate at that timestamp
+    // Get emission rate at or before this timestamp (seeded at timestamp 0 by `emissions` command)
     const rates = this.db.getEmissionRates(undefined, timestamp);
     if (rates.length === 0) {
-      return 0;
+      return 0; // No rate data — run `emissions` command to seed
     }
-    const rateAt = rates[rates.length - 1]; // Most recent rate before timestamp
-    const rateAnnual = Number(rateAt.new_rate) / 1e16; // Convert to percentage
+    const rateAt = rates[rates.length - 1];
+    const rateAnnual = Number(rateAt.new_rate) / 1e16;
 
     // Calculate total weight and debt receiver weight
     let totalWeight = 0;
@@ -310,7 +326,7 @@ export class EmissionsCalculator {
       }
     }
 
-    if (totalWeight === 0 || pairTVL === 0) {
+    if (totalWeight === 0 || pairDenominator === 0) {
       return 0;
     }
 
@@ -323,18 +339,19 @@ export class EmissionsCalculator {
     const pairAnnualRSUP = debtReceiverAnnualRSUP * (feeShare / 100);
     const annualValue = pairAnnualRSUP * rsupPrice;
 
-    return (annualValue / pairTVL) * 100;
+    return (annualValue / pairDenominator) * 100;
   }
 
   /**
    * Calculate average emissions APY for a pair over a time period.
+   * @param avgDenominator Average denominator in USD (totalBorrow preferred, TVL fallback)
    */
   calculateAverageEmissionsAPY(
     pairAddress: string,
     startTime: number,
     endTime: number,
     rsupPrice: number,
-    avgTVL: number
+    avgDenominator: number
   ): number {
     // Calculate fee share for this period
     const interestByPair = this.db.getTotalInterestByPair(startTime, endTime);
@@ -348,24 +365,36 @@ export class EmissionsCalculator {
       ? (Number(pairInterest) / Number(totalInterest)) * 100
       : 0;
 
-    // Get average emission rate for the period
-    const rates = this.db.getEmissionRates(startTime, endTime);
+    // Get emission rates: first try within period, then fall back to most recent rate before period
+    let rates = this.db.getEmissionRates(startTime, endTime);
     if (rates.length === 0) {
-      return 0;
+      // No rate changes in period — check for most recent rate before/at period start
+      // (seeded at timestamp 0 by `emissions` command)
+      rates = this.db.getEmissionRates(undefined, endTime);
     }
 
-    // Use time-weighted average of rates
-    let weightedSum = 0;
-    let totalDuration = 0;
-    for (let i = 0; i < rates.length; i++) {
-      const rateStart = Math.max(rates[i].timestamp, startTime);
-      const rateEnd = i < rates.length - 1 ? rates[i + 1].timestamp : endTime;
-      const duration = rateEnd - rateStart;
-      const rateAnnual = Number(rates[i].new_rate) / 1e16;
-      weightedSum += rateAnnual * duration;
-      totalDuration += duration;
+    if (rates.length === 0) {
+      return 0; // No rate data — run `emissions` command to seed
     }
-    const avgRate = totalDuration > 0 ? weightedSum / totalDuration : 0;
+
+    let avgRate: number;
+    if (rates.length === 1 || rates[0].timestamp <= startTime) {
+      // Single rate covers entire period (common case: rate hasn't changed since deployment)
+      avgRate = Number(rates[rates.length - 1].new_rate) / 1e16;
+    } else {
+      // Use time-weighted average of rates within the period
+      let weightedSum = 0;
+      let totalDuration = 0;
+      for (let i = 0; i < rates.length; i++) {
+        const rateStart = Math.max(rates[i].timestamp, startTime);
+        const rateEnd = i < rates.length - 1 ? rates[i + 1].timestamp : endTime;
+        const duration = rateEnd - rateStart;
+        const rateAnnual = Number(rates[i].new_rate) / 1e16;
+        weightedSum += rateAnnual * duration;
+        totalDuration += duration;
+      }
+      avgRate = totalDuration > 0 ? weightedSum / totalDuration : 0;
+    }
 
     // Get average RSUP supply
     const supplyAt = this.db.getRSUPSupplyAt(endTime);
@@ -385,7 +414,7 @@ export class EmissionsCalculator {
       }
     }
 
-    if (totalWeight === 0 || avgTVL === 0) {
+    if (totalWeight === 0 || avgDenominator === 0) {
       return 0;
     }
 
@@ -395,7 +424,7 @@ export class EmissionsCalculator {
     const pairAnnualRSUP = debtReceiverAnnualRSUP * (feeShare / 100);
     const annualValue = pairAnnualRSUP * rsupPrice;
 
-    return (annualValue / avgTVL) * 100;
+    return (annualValue / avgDenominator) * 100;
   }
 
   /**

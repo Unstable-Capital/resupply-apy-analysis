@@ -13,6 +13,8 @@ import {
   RedeemedEvent,
   EmissionsRateUpdatedEvent,
   EmissionsAllocatedEvent,
+  ReceiverWeightsSetEvent,
+  ReceiverAddedEvent,
   RSUPTransferEvent,
   BorrowEvent,
   RepayEvent,
@@ -35,6 +37,9 @@ interface EventLogRow {
   TOPICS: string[];
   DATA: string;
 }
+
+// EmissionsController and RSUP token deployed around this block (March 2025)
+const DEPLOYMENT_BLOCK = 21700000;
 
 // Sync state keys for different contract types
 const SYNC_STATE_KEYS = {
@@ -87,14 +92,19 @@ export class SnowflakeFetcher {
    */
   private async executeQuery<T>(sql: string): Promise<T[]> {
     const conn = await this.connect();
+    const startMs = Date.now();
+    console.log(`  Sending query to Snowflake...`);
 
     return new Promise((resolve, reject) => {
       conn.execute({
         sqlText: sql,
         complete: (err, stmt, rows) => {
+          const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
           if (err) {
+            console.log(`  Query failed after ${elapsed}s`);
             reject(new Error(`Query failed: ${err.message}`));
           } else {
+            console.log(`  Query returned ${(rows || []).length} rows in ${elapsed}s`);
             resolve((rows || []) as T[]);
           }
         },
@@ -364,12 +374,15 @@ LIMIT 100000
 
       if (!decoded) return null;
 
+      // ABI: EmissionsRateUpdated(uint256 indexed epoch, uint256 rate)
+      // epoch is indexed (topics[1]), rate is in data
+      // We map epoch → oldRate and rate → newRate to fit the existing DB schema
       return {
         blockNumber: log.BLOCK_NUMBER,
         timestamp: Math.floor(new Date(log.BLOCK_TIMESTAMP).getTime() / 1000),
         txHash: log.TX_HASH,
-        oldRate: BigInt(decoded.args[0].toString()),
-        newRate: BigInt(decoded.args[1].toString()),
+        oldRate: BigInt(decoded.args.epoch.toString()),
+        newRate: BigInt(decoded.args.rate.toString()),
       };
     } catch (error) {
       console.error('Failed to decode EmissionsRateUpdated event:', error);
@@ -387,20 +400,90 @@ LIMIT 100000
 
       if (!decoded) return null;
 
-      // receiver is indexed (topics[1])
-      const receiver = log.TOPICS.length > 1
-        ? ethers.getAddress('0x' + log.TOPICS[1].slice(26))
-        : decoded.args[0];
+      // ABI: EmissionsAllocated(address indexed receiver, uint256 indexed epoch, bool indexed unallocated, uint256 amount)
+      // receiver in topics[1], epoch in topics[2], unallocated in topics[3], amount in data
+      return {
+        blockNumber: log.BLOCK_NUMBER,
+        timestamp: Math.floor(new Date(log.BLOCK_TIMESTAMP).getTime() / 1000),
+        txHash: log.TX_HASH,
+        receiver: decoded.args.receiver,
+        amount: BigInt(decoded.args.amount.toString()),
+      };
+    } catch (error) {
+      console.error('Failed to decode EmissionsAllocated event:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Decode ReceiverWeightsSet event.
+   * ABI: ReceiverWeightsSet(uint256[] receiverIds, uint256[] weights)
+   * Needs receiverIdMap to resolve IDs → addresses.
+   */
+  private decodeReceiverWeightsSetEvent(
+    log: EventLogRow,
+    receiverIdMap: Map<number, string>
+  ): ReceiverWeightsSetEvent | null {
+    try {
+      const iface = eventInterfaces.ReceiverWeightsSet;
+      const decoded = iface.parseLog({
+        topics: log.TOPICS,
+        data: log.DATA,
+      });
+
+      if (!decoded) return null;
+
+      const receiverIds = (decoded.args.receiverIds as bigint[]).map(id => Number(id));
+      const weights = (decoded.args.weights as bigint[]).map(w => BigInt(w));
+
+      // Resolve IDs to addresses
+      const receivers: string[] = [];
+      for (const id of receiverIds) {
+        const addr = receiverIdMap.get(id);
+        if (!addr) {
+          console.warn(`  Warning: Cannot resolve receiver ID ${id} to address. Skipping.`);
+          return null;
+        }
+        receivers.push(addr);
+      }
 
       return {
         blockNumber: log.BLOCK_NUMBER,
         timestamp: Math.floor(new Date(log.BLOCK_TIMESTAMP).getTime() / 1000),
         txHash: log.TX_HASH,
-        receiver: receiver,
-        amount: BigInt(decoded.args[1].toString()),
+        receivers,
+        weights,
       };
     } catch (error) {
-      console.error('Failed to decode EmissionsAllocated event:', error);
+      console.error('Failed to decode ReceiverWeightsSet event:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Decode ReceiverAdded event.
+   * ABI: ReceiverAdded(uint256 indexed id, address indexed receiver)
+   * id in topics[1], receiver in topics[2], no data.
+   */
+  private decodeReceiverAddedEvent(log: EventLogRow): ReceiverAddedEvent | null {
+    try {
+      const iface = eventInterfaces.ReceiverAdded;
+      const decoded = iface.parseLog({
+        topics: log.TOPICS,
+        data: log.DATA,
+      });
+
+      if (!decoded) return null;
+
+      return {
+        blockNumber: log.BLOCK_NUMBER,
+        timestamp: Math.floor(new Date(log.BLOCK_TIMESTAMP).getTime() / 1000),
+        txHash: log.TX_HASH,
+        id: Number(decoded.args.id),
+        receiver: (decoded.args.receiver as string).toLowerCase(),
+      };
+    } catch (error) {
+      console.error('Failed to decode ReceiverAdded event:', error);
       return null;
     }
   }
@@ -447,13 +530,13 @@ LIMIT 100000
    */
   async syncEvents(options: { fullSync?: boolean } = {}): Promise<{
     pairEvents: { interest: number; redemptions: number; borrows: number; repays: number };
-    emissionsEvents: { rateUpdates: number; allocations: number };
+    emissionsEvents: { rateUpdates: number; allocations: number; weightUpdates: number };
     rsupMints: number;
     lastBlock: number;
   }> {
     const results = {
       pairEvents: { interest: 0, redemptions: 0, borrows: 0, repays: 0 },
-      emissionsEvents: { rateUpdates: 0, allocations: 0 },
+      emissionsEvents: { rateUpdates: 0, allocations: 0, weightUpdates: 0 },
       rsupMints: 0,
       lastBlock: 0,
     };
@@ -471,20 +554,19 @@ LIMIT 100000
     // Sync emissions events
     console.log('\n=== Syncing Emissions Events ===');
     const emissionsLastBlock = options.fullSync ? undefined : this.getLastSyncedBlock(SYNC_STATE_KEYS.EMISSIONS_CONTROLLER);
-    if (emissionsLastBlock) {
-      console.log(`Resuming from block ${emissionsLastBlock}`);
-    }
-    const emissionsResult = await this.syncEmissionsEvents(emissionsLastBlock ?? undefined);
+    // Use deployment block as floor to avoid scanning all of Ethereum history
+    const emissionsFromBlock = emissionsLastBlock ?? DEPLOYMENT_BLOCK;
+    console.log(`Querying from block ${emissionsFromBlock}${emissionsLastBlock ? ' (resuming)' : ' (deployment block)'}...`);
+    const emissionsResult = await this.syncEmissionsEvents(emissionsFromBlock);
     results.emissionsEvents = emissionsResult;
     results.lastBlock = Math.max(results.lastBlock, emissionsResult.lastBlock);
 
     // Sync RSUP mints
     console.log('\n=== Syncing RSUP Mints ===');
     const rsupLastBlock = options.fullSync ? undefined : this.getLastSyncedBlock(SYNC_STATE_KEYS.RSUP_TOKEN);
-    if (rsupLastBlock) {
-      console.log(`Resuming from block ${rsupLastBlock}`);
-    }
-    const rsupResult = await this.syncRSUPMints(rsupLastBlock ?? undefined);
+    const rsupFromBlock = rsupLastBlock ?? DEPLOYMENT_BLOCK;
+    console.log(`Querying from block ${rsupFromBlock}${rsupLastBlock ? ' (resuming)' : ' (deployment block)'}...`);
+    const rsupResult = await this.syncRSUPMints(rsupFromBlock);
     results.rsupMints = rsupResult.mints;
     results.lastBlock = Math.max(results.lastBlock, rsupResult.lastBlock);
 
@@ -582,8 +664,27 @@ LIMIT 100000
   private async syncEmissionsEvents(fromBlock?: number): Promise<{
     rateUpdates: number;
     allocations: number;
+    weightUpdates: number;
     lastBlock: number;
   }> {
+    // First, run a diagnostic count to check if any events exist for this contract
+    const emissionsAddr = PROTOCOL_CONTRACTS.EMISSIONS_CONTROLLER.toLowerCase();
+    const diagBlockFilter = fromBlock ? `AND BLOCK_NUMBER > ${fromBlock}` : '';
+    const diagQuery = `SELECT COUNT(*) as CNT FROM FACT_EVENT_LOGS WHERE LOWER(CONTRACT_ADDRESS) = '${emissionsAddr}' ${diagBlockFilter}`;
+    console.log('Running diagnostic count for EmissionsController events...');
+    try {
+      const diagRows = await this.executeQuery<{ CNT: number }>(diagQuery);
+      const count = diagRows[0]?.CNT ?? 0;
+      console.log(`  EmissionsController has ${count} total events in Snowflake${fromBlock ? ` (after block ${fromBlock})` : ''}`);
+      if (count === 0) {
+        console.log('  Warning: No events found. Flipside may not index this contract.');
+        console.log(`  Contract: ${emissionsAddr}`);
+        return { rateUpdates: 0, allocations: 0, weightUpdates: 0, lastBlock: fromBlock ?? 0 };
+      }
+    } catch (diagError) {
+      console.log('  Diagnostic query failed, proceeding with main query...');
+    }
+
     const query = this.buildEmissionsEventsQuery(fromBlock);
     console.log('Running emissions events query...');
 
@@ -596,13 +697,44 @@ LIMIT 100000
 
     if (rows.length === 0) {
       console.log('No new emissions events found.');
-      return { rateUpdates: 0, allocations: 0, lastBlock: fromBlock ?? 0 };
+      return { rateUpdates: 0, allocations: 0, weightUpdates: 0, lastBlock: fromBlock ?? 0 };
     }
 
     console.log(`Fetched ${rows.length} raw emissions events`);
 
+    // Two-pass decoding:
+    // Pass 1: Decode ReceiverAdded events to build ID→address map
+    //         (needed for ReceiverWeightsSet which emits IDs not addresses)
+    const receiverIdMap = new Map<number, string>();
+
+    // Pre-load existing receiver metadata from DB for incremental syncs
+    const existingMetadata = this.db.getAllReceiverMetadata();
+    // receiver_metadata doesn't store IDs directly, so we rely on ReceiverAdded events
+    // being in the current batch or a previous full sync
+
+    const receiverAddedEvents: ReceiverAddedEvent[] = [];
+    for (const row of rows) {
+      const topic0 = row.TOPICS[0]?.toLowerCase();
+      if (topic0 === TOPICS.ReceiverAdded.toLowerCase()) {
+        const event = this.decodeReceiverAddedEvent(row);
+        if (event) {
+          receiverAddedEvents.push(event);
+          receiverIdMap.set(event.id, event.receiver);
+        }
+      }
+    }
+
+    if (receiverAddedEvents.length > 0) {
+      console.log(`  Built receiver ID map from ${receiverAddedEvents.length} ReceiverAdded events:`);
+      for (const [id, addr] of receiverIdMap) {
+        console.log(`    ID ${id} → ${addr}`);
+      }
+    }
+
+    // Pass 2: Decode all other events
     const rateUpdates: EmissionsRateUpdatedEvent[] = [];
     const allocations: EmissionsAllocatedEvent[] = [];
+    const weightUpdates: ReceiverWeightsSetEvent[] = [];
 
     for (const row of rows) {
       const topic0 = row.TOPICS[0]?.toLowerCase();
@@ -613,11 +745,17 @@ LIMIT 100000
       } else if (topic0 === TOPICS.EmissionsAllocated.toLowerCase()) {
         const event = this.decodeEmissionsAllocatedEvent(row);
         if (event) allocations.push(event);
+      } else if (topic0 === TOPICS.ReceiverWeightsSet.toLowerCase()) {
+        const event = this.decodeReceiverWeightsSetEvent(row, receiverIdMap);
+        if (event) weightUpdates.push(event);
       }
+      // ReceiverAdded already processed in pass 1
     }
 
     console.log(`Decoded ${rateUpdates.length} EmissionsRateUpdated events`);
     console.log(`Decoded ${allocations.length} EmissionsAllocated events`);
+    console.log(`Decoded ${weightUpdates.length} ReceiverWeightsSet events`);
+    console.log(`Decoded ${receiverAddedEvents.length} ReceiverAdded events`);
 
     // Store in database
     if (rateUpdates.length > 0) {
@@ -625,6 +763,13 @@ LIMIT 100000
     }
     if (allocations.length > 0) {
       this.db.insertEmissionsAllocated(allocations);
+    }
+    if (weightUpdates.length > 0) {
+      this.db.insertReceiverWeights(weightUpdates);
+    }
+    // Store receiver metadata from ReceiverAdded events
+    for (const event of receiverAddedEvents) {
+      this.db.insertReceiverMetadata(event.receiver, `Receiver #${event.id}`, 'other');
     }
 
     // Update sync state
@@ -637,6 +782,7 @@ LIMIT 100000
     return {
       rateUpdates: rateUpdates.length,
       allocations: allocations.length,
+      weightUpdates: weightUpdates.length + receiverAddedEvents.length,
       lastBlock,
     };
   }

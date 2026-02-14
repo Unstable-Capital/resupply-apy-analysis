@@ -137,19 +137,6 @@ CREATE TABLE IF NOT EXISTS rsup_prices (
 CREATE INDEX IF NOT EXISTS idx_rsup_prices_time
 ON rsup_prices(timestamp);
 
--- Resupply pair TVL history (from DefiLlama initially)
-CREATE TABLE IF NOT EXISTS pair_tvl (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  pair_address TEXT NOT NULL,
-  timestamp INTEGER NOT NULL,
-  tvl_usd REAL NOT NULL,
-  source TEXT NOT NULL,  -- 'defillama', 'events'
-  UNIQUE(pair_address, timestamp, source)
-);
-
-CREATE INDEX IF NOT EXISTS idx_pair_tvl_time
-ON pair_tvl(pair_address, timestamp);
-
 -- Borrow/Repay events for tracking total borrow per pair
 CREATE TABLE IF NOT EXISTS borrow_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -177,10 +164,27 @@ CREATE TABLE IF NOT EXISTS pair_total_borrow (
 
 CREATE INDEX IF NOT EXISTS idx_pair_total_borrow_pair_time
 ON pair_total_borrow(pair_address, timestamp);
+
+-- Pre-aggregated daily interest totals per pair (materialized for fast fee-share queries)
+CREATE TABLE IF NOT EXISTS interest_daily_totals (
+  pair_address TEXT NOT NULL,
+  day_timestamp INTEGER NOT NULL,
+  total_interest TEXT NOT NULL,
+  event_count INTEGER NOT NULL,
+  UNIQUE(pair_address, day_timestamp)
+);
+
+CREATE INDEX IF NOT EXISTS idx_interest_daily_totals_day
+ON interest_daily_totals(day_timestamp);
 `;
 
 // Migration: add total_borrow_at_event column to redemptions table.
 // This stores the on-chain totalBorrow.amount fetched via archive RPC at the redemption block.
 export const MIGRATION_ADD_TOTAL_BORROW = `
 ALTER TABLE redemptions ADD COLUMN total_borrow_at_event TEXT;
+`;
+
+// Migration: add receiver_name column to receiver_weights table.
+export const MIGRATION_ADD_RECEIVER_NAME = `
+ALTER TABLE receiver_weights ADD COLUMN receiver_name TEXT;
 `;

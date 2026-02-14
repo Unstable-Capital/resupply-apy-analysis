@@ -19,51 +19,27 @@ export class RealReturnAnalyzer {
   private db: DatabaseClient;
   private defiLlama: DefiLlamaFetcher;
   private emissionsCalculator: EmissionsCalculator | null;
-  private rsupPrice: number = DEFAULT_RSUP_PRICE;
-  private rsupPriceManuallySet: boolean = false;
 
   constructor(db: DatabaseClient) {
     this.db = db;
     this.defiLlama = new DefiLlamaFetcher(db);
     this.emissionsCalculator = createEmissionsCalculatorFromEnv(db);
-
-    // Auto-load latest RSUP price from database
-    const latestPrice = this.db.getLatestRSUPPrice();
-    if (latestPrice) {
-      this.rsupPrice = latestPrice.price_usd;
+    // For historical analysis, EmissionsCalculator is needed even without RPC
+    // since calculateAverageEmissionsAPY uses only DB data.
+    if (!this.emissionsCalculator) {
+      this.emissionsCalculator = new EmissionsCalculator('http://unused-for-historical', db);
     }
   }
 
   /**
-   * Manually set RSUP price for emissions APY calculation.
-   * When set, overrides both the DB price and the default.
-   */
-  setRSUPPrice(price: number): void {
-    this.rsupPrice = price;
-    this.rsupPriceManuallySet = true;
-  }
-
-  /**
-   * Get the RSUP price to use for a given timestamp.
-   * If manually set via setRSUPPrice(), always returns that.
-   * Otherwise queries the DB for the closest price, falling back to the default.
+   * Get the RSUP price for a given timestamp from DB, falling back to default.
    */
   private getRSUPPriceForTimestamp(timestamp: number): number {
-    if (this.rsupPriceManuallySet) {
-      return this.rsupPrice;
-    }
     const dbPrice = this.db.getRSUPPriceAt(timestamp);
     if (dbPrice) {
       return dbPrice.price_usd;
     }
     return DEFAULT_RSUP_PRICE;
-  }
-
-  /**
-   * Get the current RSUP price (latest from DB, manual override, or default).
-   */
-  getRSUPPrice(): number {
-    return this.rsupPrice;
   }
 
   /**
@@ -160,8 +136,9 @@ export class RealReturnAnalyzer {
         totalBorrow = archiveTotalBorrow;
       } else {
         archiveMissing++;
-        // Fall back to event-reconstructed estimate
-        totalBorrow = this.db.getTotalBorrowAt(pairAddress, redemption.timestamp);
+        // Fall back to nearest daily totalBorrow snapshot
+        const snapshot = this.db.getTotalBorrowSnapshotAt(pairAddress, redemption.timestamp);
+        totalBorrow = snapshot ?? 0n;
       }
 
       if (totalBorrow > 0n) {
@@ -261,9 +238,10 @@ export class RealReturnAnalyzer {
   }
 
   /**
-   * Calculate real return for a specific pair over a time period
+   * Calculate historical real return for a specific pair over a time period.
+   * Uses only time-series DB data (no live RPC calls).
    */
-  async calculateRealReturn(
+  async calculateHistoricalReturn(
     pairAddress: string,
     startDate: Date,
     endDate: Date
@@ -298,44 +276,65 @@ export class RealReturnAnalyzer {
     // Calculate redemption loss rate
     const redemptionLoss = this.calculateRedemptionLossRate(pairAddress, startTime, endTime);
 
-    // Get RSUP emissions APY (requires RPC)
-    // Use time-aware RSUP price: midpoint of analysis period
-    const midpointTimestamp = Math.floor((startTime + endTime) / 2);
-    const rsupPriceForPeriod = this.getRSUPPriceForTimestamp(midpointTimestamp);
+    // Get RSUP emissions APY from historical DB data (no RPC needed)
+    // Use average RSUP price over the analysis period
+    const avgPrice = this.db.getAverageRSUPPrice(startTime, endTime);
+    const rsupPriceForPeriod = avgPrice ?? DEFAULT_RSUP_PRICE;
+
+    // Compute context: totalBorrow, TVL, fee share
+    const addr = pairAddress.toLowerCase();
+    let totalBorrowUSD = 0;
+    const avgTotalBorrow = this.db.getAverageTotalBorrow(addr, startTime, endTime);
+    if (avgTotalBorrow !== undefined && avgTotalBorrow > 0n) {
+      totalBorrowUSD = Number(avgTotalBorrow) / 1e18;
+    }
+
+    let avgTVL = 0;
+    if (mapping) {
+      const tvlRates = this.db.getUnderlyingRates(mapping.defillama_pool_id, startTime, endTime);
+      const validRates = tvlRates.filter(r => r.tvl_usd !== null && r.tvl_usd! > 0);
+      if (validRates.length > 0) {
+        avgTVL = validRates.reduce((sum, r) => sum + r.tvl_usd!, 0) / validRates.length;
+      }
+    }
+
+    // Fee share: pair's proportion of total protocol interest
+    const interestByPair = this.db.getTotalInterestByPair(startTime, endTime);
+    let totalInterest = BigInt(0);
+    for (const interest of interestByPair.values()) {
+      totalInterest += interest;
+    }
+    const pairInterest = interestByPair.get(addr) || BigInt(0);
+    const feeShare = totalInterest > 0
+      ? (Number(pairInterest) / Number(totalInterest)) * 100
+      : 0;
+
+    // RSUP emissions denominator: prefer totalBorrow, fall back to TVL
+    let emissionsDenominator = totalBorrowUSD > 0 ? totalBorrowUSD : avgTVL;
+
     let rsupEmissionsAPY = 0;
     if (this.emissionsCalculator) {
-      try {
-        const currentAPY = await this.defiLlama.getCurrentAPY(pairAddress);
-        const tvl = currentAPY?.tvlUsd ?? 0;
+      if (emissionsDenominator === 0) {
+        console.warn(`  Warning: No totalBorrow or historical TVL data for ${pairAddress}. RSUP emissions APY will be 0.`);
+      }
 
-        if (tvl > 0) {
-          const pairTVLs = new Map<string, number>();
-          pairTVLs.set(pairAddress.toLowerCase(), tvl);
-
-          const emissionsAPYs = await this.emissionsCalculator.calculatePairEmissionsAPY(
-            rsupPriceForPeriod,
-            pairTVLs
-          );
-
-          const pairEmissions = emissionsAPYs.find(
-            e => e.pairAddress === pairAddress.toLowerCase()
-          );
-          rsupEmissionsAPY = pairEmissions?.emissionsAPY ?? 0;
-        }
-      } catch (error) {
-        // RPC not available, skip emissions calculation
+      if (emissionsDenominator > 0) {
+        rsupEmissionsAPY = this.emissionsCalculator.calculateAverageEmissionsAPY(
+          addr,
+          startTime,
+          endTime,
+          rsupPriceForPeriod,
+          emissionsDenominator
+        );
       }
     }
 
     const borrowAPY = borrowResult.avgAPY;
-    // Spread includes CRV rewards since they are earned on the supplied position
-    const spreadAPY = supplyAPY + crvRewardAPY - borrowAPY;
     const maxLeverage = DEFAULT_MAX_LEVERAGE;
-    const leveragedSpreadAPY = spreadAPY * maxLeverage;
-    // RSUP emissions are not leveraged (distributed per unit of debt, not supply)
-    const totalRewardsAPY = rsupEmissionsAPY;
-    // Real APY = leveraged spread (incl. CRV) + RSUP emissions - redemption losses
-    const realAPY = leveragedSpreadAPY + totalRewardsAPY - redemptionLoss.lossRate;
+    // Net gain on the leveraged (borrowed) portion
+    const leveragedPortionAPY = crvRewardAPY + rsupEmissionsAPY - borrowAPY - redemptionLoss.lossRate;
+    // Real APY = supplyAPY * leverage + leveragedPortionAPY * (leverage - 1)
+    const realAPY = supplyAPY * maxLeverage + leveragedPortionAPY * (maxLeverage - 1);
 
     return {
       pair: pairAddress,
@@ -346,14 +345,18 @@ export class RealReturnAnalyzer {
       },
       supplyAPY,
       borrowAPY,
-      spreadAPY,
       crvRewardAPY,
       rsupEmissionsAPY,
       redemptionLossRate: redemptionLoss.lossRate,
       maxLeverage,
-      leveragedSpreadAPY,
-      totalRewardsAPY,
+      leveragedPortionAPY,
       realAPY,
+      context: {
+        totalBorrowUSD: totalBorrowUSD,
+        rsupPrice: rsupPriceForPeriod,
+        feeShare,
+        tvlUSD: avgTVL,
+      },
       dataPoints: {
         interestRateSnapshots: borrowResult.count,
         redemptionEvents: redemptionLoss.eventCount,
@@ -363,9 +366,10 @@ export class RealReturnAnalyzer {
   }
 
   /**
-   * Get summary for all pairs
+   * Get current snapshot summary for all pairs.
+   * Intentionally uses latest/current data sources.
    */
-  async getSummary(): Promise<PairSummary[]> {
+  async getCurrentSummary(): Promise<PairSummary[]> {
     const summaries: PairSummary[] = [];
 
     // Use last 30 days as default period
@@ -374,24 +378,34 @@ export class RealReturnAnalyzer {
     const startTime = Math.floor(startDate.getTime() / 1000);
     const endTime = Math.floor(endDate.getTime() / 1000);
 
-    // Get pair TVLs from DefiLlama
-    const pairTVLs = new Map<string, number>();
+    // Resolve denominator for each pair: prefer totalBorrow (debt-side) over TVL (supply-side)
+    const pairDenominators = new Map<string, number>();
     for (const [, pairConfig] of Object.entries(PAIRS)) {
       const pairAddress = pairConfig.address.toLowerCase();
+
+      // Try latest totalBorrow from daily snapshots (last 30 days average)
+      const avgTotalBorrow = this.db.getAverageTotalBorrow(pairAddress, startTime, endTime);
+      if (avgTotalBorrow !== undefined && avgTotalBorrow > 0n) {
+        pairDenominators.set(pairAddress, Number(avgTotalBorrow) / 1e18);
+        continue;
+      }
+
+      // Fall back to DefiLlama TVL
       const currentAPY = await this.defiLlama.getCurrentAPY(pairAddress);
       if (currentAPY?.tvlUsd) {
-        pairTVLs.set(pairAddress, currentAPY.tvlUsd);
+        pairDenominators.set(pairAddress, currentAPY.tvlUsd);
       }
     }
 
-    // Calculate RSUP emissions APY for all pairs (use latest price from DB or override)
-    const rsupPriceForSummary = this.rsupPrice;
+    // Calculate RSUP emissions APY for all pairs (use latest price from DB)
+    const latestPrice = this.db.getLatestRSUPPrice();
+    const rsupPriceForSummary = latestPrice?.price_usd ?? DEFAULT_RSUP_PRICE;
     let emissionsAPYMap = new Map<string, PairEmissionsAPY>();
     if (this.emissionsCalculator) {
       try {
         const emissionsData = await this.emissionsCalculator.calculatePairEmissionsAPY(
           rsupPriceForSummary,
-          pairTVLs
+          pairDenominators
         );
         for (const e of emissionsData) {
           emissionsAPYMap.set(e.pairAddress, e);
@@ -417,29 +431,26 @@ export class RealReturnAnalyzer {
       const latestSupplyAPY = currentAPY?.apyBase ?? 0;
       const latestBorrowAPY = borrowResult.avgAPY;
       const crvRewardAPY = currentAPY?.apyReward ?? 0;
-      // Spread includes CRV rewards since they are earned on the supplied position
-      const spreadAPY = latestSupplyAPY + crvRewardAPY - latestBorrowAPY;
       const tvlUsd = currentAPY?.tvlUsd ?? 0;
 
       // Get RSUP emissions APY from pre-calculated map
       const pairEmissions = emissionsAPYMap.get(pairAddress);
       const rsupEmissionsAPY = pairEmissions?.emissionsAPY ?? 0;
 
-      const leveragedSpreadAPY = spreadAPY * DEFAULT_MAX_LEVERAGE;
-      const totalRewardsAPY = rsupEmissionsAPY;
-      const realAPY = leveragedSpreadAPY + totalRewardsAPY;
+      // Net gain on the leveraged (borrowed) portion
+      const leveragedPortionAPY = crvRewardAPY + rsupEmissionsAPY - latestBorrowAPY;
+      // Real APY = supplyAPY * leverage + leveragedPortionAPY * (leverage - 1)
+      const realAPY = latestSupplyAPY * DEFAULT_MAX_LEVERAGE + leveragedPortionAPY * (DEFAULT_MAX_LEVERAGE - 1);
 
       summaries.push({
         address: pairConfig.address,
         name: pairConfig.name,
         latestSupplyAPY,
         latestBorrowAPY,
-        spreadAPY,
         crvRewardAPY,
         rsupEmissionsAPY,
-        totalRewardsAPY,
         redemptionLossRate: 0,
-        leveragedSpreadAPY,
+        leveragedPortionAPY,
         realAPY,
         tvlUsd,
         totalRedemptions: this.db.getTotalRedemptions(pairAddress),
@@ -454,27 +465,24 @@ export class RealReturnAnalyzer {
    * Format result as a human-readable string
    */
   static formatResult(result: RealReturnResult): string {
+    const lev = result.maxLeverage;
     const lines = [
       `\n=== ${result.pairName} (${result.pair}) ===`,
       `Period: ${result.period.start.toISOString().split('T')[0]} to ${result.period.end.toISOString().split('T')[0]}`,
+      `Leverage: ${lev}x`,
       '',
-      'Supply Side (earned on collateral):',
-      `  Base Supply APY:            ${result.supplyAPY.toFixed(2)}%`,
+      'Component APYs (per unit, unlevered):',
+      `  Supply APY:                 ${result.supplyAPY.toFixed(2)}%`,
       `  CRV Reward APY:             ${result.crvRewardAPY.toFixed(2)}%`,
-      `  Total Supply APY:           ${(result.supplyAPY + result.crvRewardAPY).toFixed(2)}%`,
-      '',
-      'Borrow Side (paid on debt):',
-      `  Borrow APY (Resupply):      ${result.borrowAPY.toFixed(2)}%`,
-      '',
-      `Spread APY (supply + CRV - borrow): ${result.spreadAPY.toFixed(2)}%`,
-      '',
-      `Leverage: ${result.maxLeverage}x`,
-      `  Leveraged Spread APY:       ${result.leveragedSpreadAPY.toFixed(2)}%`,
-      '',
-      'Additional Rewards:',
       `  RSUP Emissions APY:         ${result.rsupEmissionsAPY.toFixed(2)}%`,
+      `  Borrow APY:                -${result.borrowAPY.toFixed(2)}%`,
+      `  Redemption Loss Rate:      -${result.redemptionLossRate.toFixed(4)}%`,
       '',
-      `  Redemption Loss Rate:       -${result.redemptionLossRate.toFixed(4)}%`,
+      `Formula: supply * ${lev} + (CRV + RSUP - borrow - redemption) * ${lev - 1}`,
+      '',
+      `  Supply * ${lev}:              ${(result.supplyAPY * lev).toFixed(2)}%`,
+      `  Leveraged portion * ${lev - 1}:    ${(result.leveragedPortionAPY * (lev - 1)).toFixed(2)}%`,
+      `    (CRV + RSUP - borrow - redemption = ${result.leveragedPortionAPY.toFixed(2)}%)`,
       '',
       `  === TOTAL REAL APY:         ${result.realAPY.toFixed(2)}% ===`,
       '',
@@ -488,6 +496,79 @@ export class RealReturnAnalyzer {
   }
 
   /**
+   * Format time series results as a compact table.
+   */
+  static formatTimeSeries(results: RealReturnResult[]): string {
+    if (results.length === 0) return 'No results.';
+
+    const lev = results[0].maxLeverage;
+
+    // Helper to format USD amounts compactly
+    const fmtUSD = (v: number): string => {
+      if (v >= 1e6) return `$${(v / 1e6).toFixed(1)}M`;
+      if (v >= 1e3) return `$${(v / 1e3).toFixed(0)}K`;
+      return `$${v.toFixed(0)}`;
+    };
+
+    const header = [
+      'Period'.padEnd(23),
+      'Supply'.padStart(7),
+      'CRV'.padStart(6),
+      'RSUP'.padStart(6),
+      'Borrow'.padStart(7),
+      'Redmpn'.padStart(7),
+      'LevPrt'.padStart(7),
+      'Real'.padStart(8),
+      'TotBorw'.padStart(8),
+      'TVL'.padStart(8),
+      'RSUP$'.padStart(7),
+      'FeeShr'.padStart(7),
+      'IntPts'.padStart(6),
+      'RedPts'.padStart(6),
+    ].join(' | ');
+
+    const separator = '-'.repeat(header.length);
+
+    const rows = results.map(r => {
+      const from = r.period.start.toISOString().split('T')[0];
+      const to = r.period.end.toISOString().split('T')[0];
+      return [
+        `${from}→${to}`.padEnd(23),
+        `${r.supplyAPY.toFixed(2)}%`.padStart(7),
+        `${r.crvRewardAPY.toFixed(1)}%`.padStart(6),
+        `${r.rsupEmissionsAPY.toFixed(1)}%`.padStart(6),
+        `${r.borrowAPY.toFixed(2)}%`.padStart(7),
+        `${r.redemptionLossRate.toFixed(2)}%`.padStart(7),
+        `${r.leveragedPortionAPY.toFixed(1)}%`.padStart(7),
+        `${r.realAPY.toFixed(1)}%`.padStart(8),
+        fmtUSD(r.context.totalBorrowUSD).padStart(8),
+        fmtUSD(r.context.tvlUSD).padStart(8),
+        `$${r.context.rsupPrice.toFixed(3)}`.padStart(7),
+        `${r.context.feeShare.toFixed(1)}%`.padStart(7),
+        `${r.dataPoints.interestRateSnapshots}`.padStart(6),
+        `${r.dataPoints.redemptionEvents}`.padStart(6),
+      ].join(' | ');
+    });
+
+    return [
+      '',
+      `=== ${results[0].pairName} Time Series (${lev}x Leverage) ===`,
+      `${results.length} windows, ${results[0].period.start.toISOString().split('T')[0]} to ${results[results.length - 1].period.end.toISOString().split('T')[0]}`,
+      '',
+      separator,
+      header,
+      separator,
+      ...rows,
+      separator,
+      '',
+      `Formula: Real = Supply * ${lev} + LevPrt * ${lev - 1}`,
+      `LevPrt = CRV + RSUP - Borrow - Redemption`,
+      `Context: TotBorw = avg totalBorrow, TVL = avg DefiLlama TVL, RSUP$ = avg price, FeeShr = pair fee share, IntPts = AddInterest events, RedPts = Redeemed events`,
+      '',
+    ].join('\n');
+  }
+
+  /**
    * Format summary table
    */
   static formatSummaryTable(summaries: PairSummary[], rsupPrice?: number): string {
@@ -495,11 +576,10 @@ export class RealReturnAnalyzer {
       'Pair'.padEnd(18),
       'Supply'.padStart(7),
       'Borrow'.padStart(7),
-      'Spread'.padStart(7),
       'CRV'.padStart(6),
       'RSUP'.padStart(6),
-      'Lev10x'.padStart(8),
-      'Total'.padStart(8),
+      'LevPrt'.padStart(8),
+      'Real'.padStart(8),
       'TVL'.padStart(8),
     ].join(' | ');
 
@@ -509,26 +589,25 @@ export class RealReturnAnalyzer {
       s.name.padEnd(18),
       `${s.latestSupplyAPY.toFixed(2)}%`.padStart(7),
       `${s.latestBorrowAPY.toFixed(2)}%`.padStart(7),
-      `${s.spreadAPY.toFixed(2)}%`.padStart(7),
       `${s.crvRewardAPY.toFixed(1)}%`.padStart(6),
       `${s.rsupEmissionsAPY.toFixed(1)}%`.padStart(6),
-      `${s.leveragedSpreadAPY.toFixed(1)}%`.padStart(8),
+      `${s.leveragedPortionAPY.toFixed(1)}%`.padStart(8),
       `${s.realAPY.toFixed(1)}%`.padStart(8),
       `$${(s.tvlUsd / 1e6).toFixed(1)}M`.padStart(8),
     ].join(' | '));
 
     return [
       '',
-      'Resupply Pairs Summary (Current Rates)',
-      `RSUP Price: $${(rsupPrice ?? DEFAULT_RSUP_PRICE).toFixed(4)} ${rsupPrice ? '(from DB or --rsup-price)' : '(default)'}`,
+      'Resupply Pairs Summary (Current Rates, 10x Leverage)',
+      `RSUP Price: $${(rsupPrice ?? DEFAULT_RSUP_PRICE).toFixed(4)} ${rsupPrice ? '(from DB)' : '(default)'}`,
       separator,
       header,
       separator,
       ...rows,
       separator,
       '',
-      'Legend: Supply = base lending rate, CRV = Curve gauge rewards, Spread = Supply + CRV - Borrow',
-      'Lev10x = Spread × 10, Total = Lev10x + RSUP',
+      'Formula: Real = Supply * 10 + LevPrt * 9',
+      'LevPrt = CRV + RSUP - Borrow - Redemption (net gain on borrowed portion)',
       '',
     ].join('\n');
   }

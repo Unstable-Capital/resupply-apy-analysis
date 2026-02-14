@@ -1,7 +1,7 @@
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
 import * as fs from 'fs';
 import * as path from 'path';
-import { SCHEMA_SQL, MIGRATION_ADD_TOTAL_BORROW } from './schema';
+import { SCHEMA_SQL, MIGRATION_ADD_TOTAL_BORROW, MIGRATION_ADD_RECEIVER_NAME } from './schema';
 import {
   InterestRateRow,
   RedemptionRow,
@@ -26,6 +26,10 @@ export class DatabaseClient {
   private db: SqlJsDatabase | null = null;
   private dbPath: string;
   private initPromise: Promise<void> | null = null;
+
+  // In-memory caches for read-heavy, rarely-changing data
+  private poolMappingCache = new Map<string, { defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null } | undefined>();
+  private receiverMetadataCache = new Map<string, { receiver_name: string; receiver_type: string; description: string | null } | undefined>();
 
   constructor(dbPath: string = './data/resupply.db') {
     this.dbPath = dbPath;
@@ -81,14 +85,21 @@ export class DatabaseClient {
     try {
       this.db.exec(`SELECT total_borrow_at_event FROM redemptions LIMIT 0`);
     } catch {
-      // Column doesn't exist, run migration
       try {
         this.db.run(MIGRATION_ADD_TOTAL_BORROW);
       } catch (e: any) {
-        // Ignore "duplicate column" errors if migration already ran
-        if (!e.message?.includes('duplicate column')) {
-          throw e;
-        }
+        if (!e.message?.includes('duplicate column')) throw e;
+      }
+    }
+
+    // Check if receiver_name column exists on receiver_weights
+    try {
+      this.db.exec(`SELECT receiver_name FROM receiver_weights LIMIT 0`);
+    } catch {
+      try {
+        this.db.run(MIGRATION_ADD_RECEIVER_NAME);
+      } catch (e: any) {
+        if (!e.message?.includes('duplicate column')) throw e;
       }
     }
   }
@@ -393,31 +404,39 @@ export class DatabaseClient {
 
   // Pool mapping methods
   setPoolMapping(pairAddress: string, poolId: string, symbol?: string, project?: string): void {
+    const key = pairAddress.toLowerCase();
     const db = this.getDb();
     db.run(
       `INSERT OR REPLACE INTO pool_mapping
       (pair_address, defillama_pool_id, pool_symbol, pool_project)
       VALUES (?, ?, ?, ?)`,
-      [pairAddress.toLowerCase(), poolId, symbol ?? null, project ?? null]
+      [key, poolId, symbol ?? null, project ?? null]
     );
+    // Invalidate cache for this address
+    this.poolMappingCache.delete(key);
     this.save();
   }
 
   getPoolMapping(pairAddress: string): { defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null } | undefined {
+    const key = pairAddress.toLowerCase();
+    if (this.poolMappingCache.has(key)) {
+      return this.poolMappingCache.get(key);
+    }
+
     const db = this.getDb();
     const stmt = db.prepare(`
       SELECT defillama_pool_id, pool_symbol, pool_project
       FROM pool_mapping
       WHERE pair_address = ?
     `);
-    stmt.bind([pairAddress.toLowerCase()]);
+    stmt.bind([key]);
+    let result: { defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null } | undefined;
     if (stmt.step()) {
-      const row = stmt.getAsObject() as { defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null };
-      stmt.free();
-      return row;
+      result = stmt.getAsObject() as { defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null };
     }
     stmt.free();
-    return undefined;
+    this.poolMappingCache.set(key, result);
+    return result;
   }
 
   getAllPoolMappings(): Array<{ pair_address: string; defillama_pool_id: string; pool_symbol: string | null; pool_project: string | null }> {
@@ -508,26 +527,59 @@ export class DatabaseClient {
 
   getEmissionRates(startTime?: number, endTime?: number): EmissionRateRow[] {
     const db = this.getDb();
-    let sql = `SELECT * FROM emission_rates WHERE 1=1`;
-    const params: number[] = [];
 
+    // When querying a time range, also include the most recent rate BEFORE the
+    // range start. This captures the rate that was active at the beginning of
+    // the period (e.g. a genesis rate at timestamp=0 that has never changed).
     if (startTime !== undefined) {
-      sql += ` AND timestamp >= ?`;
+      // Use a single query: get all rates where timestamp < endTime that are
+      // either (a) the latest rate before startTime, or (b) within the range.
+      const params: number[] = [];
+      let sql = `SELECT * FROM emission_rates WHERE timestamp < ?`;
       params.push(startTime);
+      sql += ` ORDER BY timestamp DESC LIMIT 1`;
+
+      // First: get the rate active at period start
+      const preStmt = db.prepare(sql);
+      preStmt.bind(params);
+      const results: EmissionRateRow[] = [];
+      while (preStmt.step()) {
+        results.push(preStmt.getAsObject() as unknown as EmissionRateRow);
+      }
+      preStmt.free();
+
+      // Then: get rates that changed during the period
+      const rangeParams: number[] = [startTime];
+      let rangeSql = `SELECT * FROM emission_rates WHERE timestamp >= ?`;
+      if (endTime !== undefined) {
+        rangeSql += ` AND timestamp <= ?`;
+        rangeParams.push(endTime);
+      }
+      rangeSql += ` ORDER BY timestamp ASC`;
+
+      const rangeStmt = db.prepare(rangeSql);
+      rangeStmt.bind(rangeParams);
+      while (rangeStmt.step()) {
+        results.push(rangeStmt.getAsObject() as unknown as EmissionRateRow);
+      }
+      rangeStmt.free();
+
+      return results;
     }
+
+    // No time filter — return all
+    let sql = `SELECT * FROM emission_rates`;
     if (endTime !== undefined) {
-      sql += ` AND timestamp <= ?`;
-      params.push(endTime);
+      sql += ` WHERE timestamp <= ?`;
     }
     sql += ` ORDER BY timestamp ASC`;
 
     const stmt = db.prepare(sql);
-    if (params.length > 0) stmt.bind(params);
+    if (endTime !== undefined) stmt.bind([endTime]);
 
     const results: EmissionRateRow[] = [];
     while (stmt.step()) {
-      const row = stmt.getAsObject() as unknown as EmissionRateRow;
-      results.push(row);
+      results.push(stmt.getAsObject() as unknown as EmissionRateRow);
     }
     stmt.free();
     return results;
@@ -794,9 +846,12 @@ export class DatabaseClient {
 
   getLatestRSUPSupply(): RSUPSupplyRow | undefined {
     const db = this.getDb();
+    // The rsup_supply table has 2 entries per timestamp. Take the lower track (real globalSupply).
     const stmt = db.prepare(`
-      SELECT * FROM rsup_supply
-      ORDER BY block_number DESC
+      SELECT id, block_number, timestamp, mint_amount, cumulative_supply
+      FROM rsup_supply
+      WHERE timestamp = (SELECT MAX(timestamp) FROM rsup_supply)
+      ORDER BY CAST(cumulative_supply AS REAL) ASC
       LIMIT 1
     `);
     if (stmt.step()) {
@@ -810,10 +865,14 @@ export class DatabaseClient {
 
   getRSUPSupplyAt(timestamp: number): RSUPSupplyRow | undefined {
     const db = this.getDb();
+    // The rsup_supply table has 2 entries per timestamp (one from actual mint,
+    // one from OFT cross-chain sync). The lower track matches on-chain globalSupply.
+    // cumulative_supply is TEXT, so cast to REAL for numeric MIN.
     const stmt = db.prepare(`
-      SELECT * FROM rsup_supply
-      WHERE timestamp <= ?
-      ORDER BY timestamp DESC
+      SELECT id, block_number, timestamp, mint_amount, cumulative_supply
+      FROM rsup_supply
+      WHERE timestamp = (SELECT MAX(timestamp) FROM rsup_supply WHERE timestamp <= ?)
+      ORDER BY CAST(cumulative_supply AS REAL) ASC
       LIMIT 1
     `);
     stmt.bind([timestamp]);
@@ -875,6 +934,24 @@ export class DatabaseClient {
     return undefined;
   }
 
+  getAverageRSUPPrice(startTime: number, endTime: number): number | undefined {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT AVG(price_usd) as avg_price, COUNT(*) as count
+      FROM rsup_prices
+      WHERE timestamp >= ? AND timestamp <= ?
+    `);
+    stmt.bind([startTime, endTime]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as { avg_price: number | null; count: number };
+      stmt.free();
+      if (row.count === 0 || row.avg_price === null) return undefined;
+      return row.avg_price;
+    }
+    stmt.free();
+    return undefined;
+  }
+
   // ===========================================================================
   // RECEIVER METADATA METHODS
   // ===========================================================================
@@ -885,13 +962,16 @@ export class DatabaseClient {
     type: string,
     description?: string
   ): void {
+    const key = receiverAddress.toLowerCase();
     const db = this.getDb();
     db.run(
       `INSERT OR REPLACE INTO receiver_metadata
       (receiver_address, receiver_name, receiver_type, description)
       VALUES (?, ?, ?, ?)`,
-      [receiverAddress.toLowerCase(), name, type, description ?? null]
+      [key, name, type, description ?? null]
     );
+    // Invalidate cache for this address
+    this.receiverMetadataCache.delete(key);
     this.save();
   }
 
@@ -900,24 +980,29 @@ export class DatabaseClient {
     receiver_type: string;
     description: string | null;
   } | undefined {
+    const key = receiverAddress.toLowerCase();
+    if (this.receiverMetadataCache.has(key)) {
+      return this.receiverMetadataCache.get(key);
+    }
+
     const db = this.getDb();
     const stmt = db.prepare(`
       SELECT receiver_name, receiver_type, description
       FROM receiver_metadata
       WHERE receiver_address = ?
     `);
-    stmt.bind([receiverAddress.toLowerCase()]);
+    stmt.bind([key]);
+    let result: { receiver_name: string; receiver_type: string; description: string | null } | undefined;
     if (stmt.step()) {
-      const row = stmt.getAsObject() as {
+      result = stmt.getAsObject() as {
         receiver_name: string;
         receiver_type: string;
         description: string | null;
       };
-      stmt.free();
-      return row;
     }
     stmt.free();
-    return undefined;
+    this.receiverMetadataCache.set(key, result);
+    return result;
   }
 
   getAllReceiverMetadata(): Array<{
@@ -948,11 +1033,45 @@ export class DatabaseClient {
   }
 
   /**
-   * Get total interest earned per pair in a time period
-   * Used for calculating fee-based emissions distribution
+   * Get total interest earned per pair in a time period.
+   * Uses pre-aggregated daily totals for performance (reads ~365 rows/year
+   * instead of millions). Falls back to raw events if daily totals are empty.
    */
   getTotalInterestByPair(startTime?: number, endTime?: number): Map<string, bigint> {
     const db = this.getDb();
+
+    // Try daily totals first
+    const hasDailyTotals = this.hasInterestDailyTotals();
+    if (hasDailyTotals) {
+      let sql = `SELECT pair_address, total_interest FROM interest_daily_totals WHERE 1=1`;
+      const params: number[] = [];
+
+      if (startTime !== undefined) {
+        // Include the day containing startTime
+        const startDay = Math.floor(startTime / 86400) * 86400;
+        sql += ` AND day_timestamp >= ?`;
+        params.push(startDay);
+      }
+      if (endTime !== undefined) {
+        const endDay = Math.floor(endTime / 86400) * 86400;
+        sql += ` AND day_timestamp <= ?`;
+        params.push(endDay);
+      }
+
+      const stmt = db.prepare(sql);
+      if (params.length > 0) stmt.bind(params);
+
+      const results = new Map<string, bigint>();
+      while (stmt.step()) {
+        const row = stmt.getAsObject() as { pair_address: string; total_interest: string };
+        const current = results.get(row.pair_address) || BigInt(0);
+        results.set(row.pair_address, current + BigInt(row.total_interest));
+      }
+      stmt.free();
+      return results;
+    }
+
+    // Fallback: read raw events (slow for large datasets)
     let sql = `
       SELECT pair_address, interest_earned
       FROM interest_rates
@@ -972,7 +1091,6 @@ export class DatabaseClient {
     const stmt = db.prepare(sql);
     if (params.length > 0) stmt.bind(params);
 
-    // Sum in JavaScript to handle bigints properly
     const results = new Map<string, bigint>();
     while (stmt.step()) {
       const row = stmt.getAsObject() as { pair_address: string; interest_earned: string };
@@ -983,37 +1101,69 @@ export class DatabaseClient {
     return results;
   }
 
-  // ===========================================================================
-  // PAIR TVL METHODS
-  // ===========================================================================
-
-  insertPairTVL(pairAddress: string, timestamp: number, tvlUsd: number, source: string): void {
+  /**
+   * Check if the interest_daily_totals table has any data.
+   */
+  private hasInterestDailyTotals(): boolean {
     const db = this.getDb();
-    db.run(
-      `INSERT OR REPLACE INTO pair_tvl
-      (pair_address, timestamp, tvl_usd, source)
-      VALUES (?, ?, ?, ?)`,
-      [pairAddress.toLowerCase(), timestamp, tvlUsd, source]
-    );
-    this.save();
+    const stmt = db.prepare(`SELECT COUNT(*) as count FROM interest_daily_totals`);
+    stmt.step();
+    const result = stmt.getAsObject() as { count: number };
+    stmt.free();
+    return result.count > 0;
   }
 
-  getPairTVLAt(pairAddress: string, timestamp: number): number | undefined {
+  /**
+   * Rebuild the interest_daily_totals materialized table from raw interest_rates.
+   * Groups interest_earned by (pair_address, day) and sums as BigInt.
+   * Should be called after syncing new interest rate events.
+   */
+  rebuildInterestDailyTotals(): void {
     const db = this.getDb();
+
+    // Clear existing daily totals
+    db.run(`DELETE FROM interest_daily_totals`);
+
+    // Read all interest_rates ordered by pair and day, sum BigInts in JS
     const stmt = db.prepare(`
-      SELECT tvl_usd FROM pair_tvl
-      WHERE pair_address = ? AND timestamp <= ?
-      ORDER BY timestamp DESC
-      LIMIT 1
+      SELECT pair_address, timestamp, interest_earned
+      FROM interest_rates
+      ORDER BY pair_address, timestamp
     `);
-    stmt.bind([pairAddress.toLowerCase(), timestamp]);
-    if (stmt.step()) {
-      const row = stmt.getAsObject() as { tvl_usd: number };
-      stmt.free();
-      return row.tvl_usd;
+
+    // Accumulate per (pair, day)
+    const dailyTotals = new Map<string, { total: bigint; count: number }>();
+
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as {
+        pair_address: string;
+        timestamp: number;
+        interest_earned: string;
+      };
+      const dayTs = Math.floor(row.timestamp / 86400) * 86400;
+      const key = `${row.pair_address}|${dayTs}`;
+      const existing = dailyTotals.get(key);
+      if (existing) {
+        existing.total += BigInt(row.interest_earned);
+        existing.count++;
+      } else {
+        dailyTotals.set(key, { total: BigInt(row.interest_earned), count: 1 });
+      }
     }
     stmt.free();
-    return undefined;
+
+    // Batch insert
+    for (const [key, data] of dailyTotals) {
+      const [pairAddress, dayTsStr] = key.split('|');
+      db.run(
+        `INSERT OR REPLACE INTO interest_daily_totals
+        (pair_address, day_timestamp, total_interest, event_count)
+        VALUES (?, ?, ?, ?)`,
+        [pairAddress, parseInt(dayTsStr), data.total.toString(), data.count]
+      );
+    }
+
+    this.save();
   }
 
   // ===========================================================================
@@ -1389,6 +1539,27 @@ export class DatabaseClient {
     }
 
     return totalDuration > 0 ? BigInt(Math.floor(weightedSum / totalDuration)) : snapshots[0].totalBorrow;
+  }
+
+  /**
+   * Get all existing snapshot timestamps for a pair.
+   * Used for gap-aware sync — returns a Set so we can quickly check which dates are missing.
+   */
+  getExistingTotalBorrowTimestamps(pairAddress: string): Set<number> {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      SELECT timestamp FROM pair_total_borrow
+      WHERE pair_address = ?
+    `);
+    stmt.bind([pairAddress.toLowerCase()]);
+
+    const timestamps = new Set<number>();
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as { timestamp: number };
+      timestamps.add(row.timestamp);
+    }
+    stmt.free();
+    return timestamps;
   }
 
   /**

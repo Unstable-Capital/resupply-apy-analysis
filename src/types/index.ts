@@ -107,27 +107,27 @@ export interface RealReturnResult {
     start: Date;
     end: Date;
   };
-  // Supply side (earned on collateral, scales with leverage)
+  // Component APYs (unlevered, per unit)
   supplyAPY: number;          // Base lending APY from underlying pool
   crvRewardAPY: number;       // CRV gauge rewards from Curve Lend pool
-  // Borrow side (paid on debt, scales with leverage)
   borrowAPY: number;          // Borrow rate from Resupply pair
-  // Spread = supplyAPY + crvRewardAPY - borrowAPY
-  spreadAPY: number;          // Net rate before leverage (includes CRV rewards)
-
-  // Additional rewards (not leveraged)
   rsupEmissionsAPY: number;   // RSUP emissions from Resupply
-
-  // Losses
   redemptionLossRate: number; // Annualized loss from redemptions
 
   // Leverage calculations
   maxLeverage: number;        // From pair config
-  leveragedSpreadAPY: number; // spreadAPY * leverage
+  // Net gain on the leveraged (borrowed) portion: CRV + RSUP - borrow - redemption
+  leveragedPortionAPY: number;
+  // Real APY = supplyAPY * leverage + leveragedPortionAPY * (leverage - 1)
+  realAPY: number;
 
-  // Totals
-  totalRewardsAPY: number;    // rsupEmissionsAPY (non-leveraged rewards)
-  realAPY: number;            // leveragedSpreadAPY + totalRewardsAPY - redemptionLossRate
+  // Context columns (inputs/metadata for the period)
+  context: {
+    totalBorrowUSD: number;    // Average total borrow in USD
+    rsupPrice: number;         // Average RSUP price used
+    feeShare: number;          // Pair's share of protocol fees (%)
+    tvlUSD: number;            // Average TVL from DefiLlama
+  };
 
   dataPoints: {
     interestRateSnapshots: number;
@@ -139,21 +139,15 @@ export interface RealReturnResult {
 export interface PairSummary {
   address: string;
   name: string;
-  // Supply side (scales with leverage)
+  // Component APYs (unlevered, per unit)
   latestSupplyAPY: number;
   crvRewardAPY: number;
-  // Borrow side (scales with leverage)
   latestBorrowAPY: number;
-  // Spread = supply + CRV - borrow (before leverage)
-  spreadAPY: number;
-  // Additional rewards (not leveraged)
   rsupEmissionsAPY: number;
-  totalRewardsAPY: number;    // rsupEmissionsAPY
-  // Losses
   redemptionLossRate: number;
-  // Totals (at max leverage)
-  leveragedSpreadAPY: number;
-  realAPY: number;            // leveragedSpreadAPY + totalRewardsAPY - redemptionLossRate
+  // Leverage calculations
+  leveragedPortionAPY: number;
+  realAPY: number;
   // Metadata
   tvlUsd: number;
   totalRedemptions: number;
@@ -197,8 +191,8 @@ export interface ReceiverAddedEvent {
   blockNumber: number;
   timestamp: number;
   txHash: string;
+  id: number;
   receiver: string;
-  weight: bigint;
 }
 
 export interface ReceiverWeightsSetEvent {
@@ -297,13 +291,6 @@ export interface RSUPPriceRow {
   source: string;
 }
 
-export interface PairTVLRow {
-  id: number;
-  pair_address: string;
-  timestamp: number;
-  tvl_usd: number;
-  source: string;
-}
 
 export interface BorrowEventRow {
   id: number;
