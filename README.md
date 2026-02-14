@@ -114,6 +114,31 @@ RSUP token emissions distributed to Resupply borrowers. Applies to `Leverage - 1
    - Uses daily `totalBorrow()` snapshots from archive RPC (run `sync-borrows`)
    - Falls back to DefiLlama `tvlUsd` if totalBorrow data is unavailable
 
+##### On-Chain RSUP Weight Mechanics vs Our Approximation
+
+On-chain, RSUP emissions to pairs are **not** distributed by fee share directly. Instead, a two-step process occurs weekly:
+
+1. A **Keeper bot** calls `work()` each epoch (weekly), which calls `pair.withdrawFees()` on every registered pair
+2. `withdrawFees()` triggers `RewardHandler.setPairWeight(pair, feeAmount)`, which computes:
+   ```
+   rate = feeAmount / timeSinceLastCollection
+   ```
+   This rate becomes the pair's weight in the `SimpleRewardStreamer`, clamped to a minimum floor (`baseMinimumWeight`).
+
+The on-chain pair share is therefore `weight_i / sum(all weights)`. Our tool approximates this as `pairInterest / totalInterest` over the analysis period.
+
+**Why this is a good approximation:** The Keeper calls `withdrawFees()` on all pairs in the same transaction, so `timeSinceLastCollection` is identical for every pair. The rate formula simplifies to `feeAmount / T`, and the share becomes `feeAmount_i / sum(feeAmount_i)` — which is exactly what our fee-share calculation computes.
+
+**Known edge cases where they diverge:**
+
+| Case | Impact |
+|------|--------|
+| **Minimum weight floor** | On-chain clamps each pair's rate to `baseMinimumWeight` (~400 reUSD/week). Low-fee pairs get boosted above pure fee-share. Our tool does not model this. |
+| **Paused pairs** | If `borrowLimit == 0`, on-chain weight is forced to 0 regardless of fees. Our tool uses DB interest data which may still include pre-pause interest. |
+| **Missed Keeper calls** | If the Keeper skips a pair or a pair was recently unpaused, time intervals differ across pairs, breaking the equivalence. |
+
+**Checking on-chain status:** Use `check-pause` and `check-rewards` CLI commands (see below) to verify current pair status against the SimpleRewardStreamer contract. As of Feb 2026, sfrxUSD/crvUSD and USDe/crvUSD show zero weight on-chain despite sfrxUSD being active (borrowLimit > 0) — likely due to a pause/unpause cycle that reset its weight before the next Keeper call.
+
 #### 5. Redemption Loss Rate
 
 Loss incurred when positions are redeemed by the protocol.
@@ -281,7 +306,7 @@ All sync commands are safe to interrupt and re-run:
 
 #### Current snapshot (`analyze-current`)
 
-Shows all pairs using latest/current data sources. Supply APY and CRV rewards use the latest DefiLlama snapshot; borrow APY uses a 30-day time-weighted average; RSUP emissions use live RPC contract state. RSUP price always comes from DB (latest synced price, or $0.10 default). Redemption losses are omitted.
+Shows all pairs using latest point-in-time snapshots. All components use the most recent available data point: Supply APY and CRV rewards from the latest DefiLlama snapshot; borrow APY from the latest on-chain `rate_per_sec`; RSUP emissions from live RPC contract state with latest totalBorrow as denominator; RSUP price from the latest DB entry (or $0.10 default). Fee share uses a trailing 30-day window (inherently a ratio of accumulated interest). Redemption losses are omitted.
 
 ```bash
 npx ts-node src/index.ts analyze-current
@@ -414,6 +439,22 @@ npx ts-node src/index.ts rebuild-cache
 npx ts-node src/index.ts pairs
 ```
 
+#### Check pair pause status (`check-pause`)
+
+Queries `borrowLimit()` on each pair contract. A pair with `borrowLimit == 0` is paused (no new borrows, no RSUP weight).
+
+```bash
+npx ts-node src/index.ts check-pause
+```
+
+#### Check RSUP reward accrual (`check-rewards`)
+
+Queries the `SimpleRewardStreamer` contract to show each pair's current weight, share of emissions, and unclaimed RSUP.
+
+```bash
+npx ts-node src/index.ts check-rewards
+```
+
 #### View sync status
 
 ```bash
@@ -455,6 +496,7 @@ https_proxy=http://proxy:port
 | WBTC/crvUSD | 0x2d8ecd48b58e53972dBC54d8d0414002B41Abc9D | WBTC |
 | WETH/crvUSD | 0xCF1deb0570c2f7dEe8C07A7e5FA2bd4b2B96520D | WETH |
 | wstETH/crvUSD | 0x4A7c64932d1ef0b4a2d430ea10184e3B87095E33 | wstETH |
+| sreUSD/crvUSD | 0xC32B0Cf36e06c790A568667A17DE80cba95A5Aad | sreUSD |
 
 ## Database Schema
 
@@ -481,12 +523,12 @@ The tool uses SQLite to store synced data. Key tables:
 
 | Area | Limitation |
 |------|-----------|
-| **Averaging inconsistency** | Borrow APY uses time-weighted average; Supply APY and CRV Rewards use simple arithmetic mean |
+| **Averaging inconsistency** | `analyze-historical`: Borrow APY uses time-weighted average; Supply APY and CRV Rewards use simple arithmetic mean. `analyze-current`: all components use latest snapshot (consistent) |
 | **Leverage** | Fixed at 10x for all pairs, not configurable per-pair |
 | **RSUP price** | Fetched daily from DefiLlama; `analyze-historical` uses average price over the period, `analyze-current` uses latest from DB; falls back to $0.10 default if no price data |
-| **Emissions denominator fallback** | `analyze-historical`: totalBorrow snapshots → historical TVL from `underlying_rates` → 0 with warning. `analyze-current` and `emissions`: totalBorrow snapshots → current DefiLlama TVL |
+| **Emissions denominator fallback** | `analyze-historical`: period avg totalBorrow → period avg TVL from `underlying_rates` → 0 with warning. `analyze-current` and `emissions`: latest totalBorrow snapshot → current DefiLlama TVL |
 | **Fee share window** | `analyze-historical` uses fee shares from the analysis period. `analyze-current` and `emissions` use trailing 30-day window from now |
-| **analyze-current vs analyze-historical** | `analyze-current` omits redemption losses (hardcoded to 0) and uses current/latest data sources. `analyze-historical` uses only time-series DB data (no RPC) |
+| **analyze-current vs analyze-historical** | `analyze-current` uses latest snapshots for all components, omits redemption losses (hardcoded to 0), and requires RPC for emissions. `analyze-historical` uses period averages from DB only (no RPC) |
 | **Redemption totalBorrow fallback** | If `sync-borrows --redemptions-only` hasn't been run, falls back to nearest daily totalBorrow snapshot (up to 24h stale) |
 | **RSUP supply in historical calc** | Uses `globalSupply` at period end, not time-weighted average across the period |
 | **RSUP supply dual entries** | The `rsup_supply` table has 2 entries per timestamp (actual mint + OFT cross-chain sync). Queries select the lower track which matches on-chain `globalSupply` |

@@ -5,7 +5,19 @@ import { PAIRS, getPairByAddress } from '../config/contracts';
 // Resupply Pair ABI - totalBorrow returns VaultAccount (uint128 amount, uint128 shares)
 const PAIR_ABI = [
   'function totalBorrow() view returns (uint128 amount, uint128 shares)',
+  'function borrowLimit() view returns (uint256)',
 ];
+
+// SimpleRewardStreamer ABI (Pair Emissions Stream)
+const STREAMER_ABI = [
+  'function earned(address account) view returns (uint256)',
+  'function balanceOf(address account) view returns (uint256)',
+  'function totalSupply() view returns (uint256)',
+  'function rewardRate() view returns (uint256)',
+  'function periodFinish() view returns (uint256)',
+];
+
+const PAIR_EMISSIONS_STREAMER = '0x11D5Bc6175E416ECCe06d7c94F232E6c7330fDd3';
 
 // Seconds per day
 const DAY_SECONDS = 86400;
@@ -64,6 +76,101 @@ export class RPCPairFetcher {
       }
       throw error;
     }
+  }
+
+  /**
+   * Check borrowLimit for a pair. Returns 0 if paused, >0 if active.
+   */
+  async getBorrowLimit(pairAddress: string): Promise<bigint> {
+    const pair = new ethers.Contract(ethers.getAddress(pairAddress.toLowerCase()), PAIR_ABI, this.provider);
+    return BigInt(await pair.borrowLimit());
+  }
+
+  /**
+   * Check pause status for all configured pairs.
+   */
+  async checkAllPairsPauseStatus(): Promise<Array<{
+    address: string;
+    name: string;
+    borrowLimit: bigint | null;
+    paused: boolean | null;
+  }>> {
+    const timeout = (ms: number) => new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('timeout')), ms)
+    );
+
+    const promises = Object.entries(PAIRS).map(async ([, config]) => {
+      try {
+        const borrowLimit = await Promise.race([
+          this.getBorrowLimit(config.address),
+          timeout(10000),
+        ]);
+        return {
+          address: config.address,
+          name: config.name,
+          borrowLimit,
+          paused: borrowLimit === 0n,
+        };
+      } catch {
+        return {
+          address: config.address,
+          name: config.name,
+          borrowLimit: null as bigint | null,
+          paused: null as boolean | null,
+        };
+      }
+    });
+
+    return Promise.all(promises);
+  }
+
+  /**
+   * Check RSUP reward status for all pairs via the SimpleRewardStreamer.
+   */
+  async checkAllPairsRewardStatus(): Promise<{
+    rewardRate: bigint;
+    periodFinish: number;
+    totalWeight: bigint;
+    pairs: Array<{
+      address: string;
+      name: string;
+      weight: bigint;
+      weightPct: number;
+      earnedRSUP: bigint;
+    }>;
+  }> {
+    const streamer = new ethers.Contract(
+      ethers.getAddress(PAIR_EMISSIONS_STREAMER.toLowerCase()),
+      STREAMER_ABI,
+      this.provider
+    );
+
+    const [rewardRate, periodFinish, totalWeight] = await Promise.all([
+      streamer.rewardRate().then((v: any) => BigInt(v)),
+      streamer.periodFinish().then((v: any) => Number(v)),
+      streamer.totalSupply().then((v: any) => BigInt(v)),
+    ]);
+
+    const pairs = [];
+    for (const [, config] of Object.entries(PAIRS)) {
+      const addr = ethers.getAddress(config.address.toLowerCase());
+      const [weight, earned] = await Promise.all([
+        streamer.balanceOf(addr).then((v: any) => BigInt(v)),
+        streamer.earned(addr).then((v: any) => BigInt(v)),
+      ]);
+      const weightPct = totalWeight > 0n
+        ? Number(weight * 10000n / totalWeight) / 100
+        : 0;
+      pairs.push({
+        address: config.address,
+        name: config.name,
+        weight,
+        weightPct,
+        earnedRSUP: earned,
+      });
+    }
+
+    return { rewardRate, periodFinish, totalWeight, pairs };
   }
 
   /**

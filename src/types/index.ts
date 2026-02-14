@@ -126,7 +126,7 @@ export interface RealReturnResult {
     totalBorrowUSD: number;    // Average total borrow in USD
     rsupPrice: number;         // Average RSUP price used
     feeShare: number;          // Pair's share of protocol fees (%)
-    tvlUSD: number;            // Average TVL from DefiLlama
+    crvPoolTVL: number;        // Underlying Curve Lend pool TVL (all depositors, not just Resupply)
   };
 
   dataPoints: {
@@ -148,8 +148,14 @@ export interface PairSummary {
   // Leverage calculations
   leveragedPortionAPY: number;
   realAPY: number;
+  // Context (inputs/metadata)
+  context: {
+    totalBorrowUSD: number;    // Latest totalBorrow in USD
+    rsupPrice: number;         // RSUP price used
+    feeShare: number;          // Pair's share of protocol fees (%)
+    crvPoolTVL: number;        // Underlying Curve Lend pool TVL (all depositors, not just Resupply)
+  };
   // Metadata
-  tvlUsd: number;
   totalRedemptions: number;
   lastSyncBlock: number | null;
 }

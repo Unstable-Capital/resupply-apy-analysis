@@ -414,8 +414,7 @@ program
       const analyzer = new RealReturnAnalyzer(db);
 
       const summaries = await analyzer.getCurrentSummary();
-      const latestPrice = db.getLatestRSUPPrice();
-      console.log(RealReturnAnalyzer.formatSummaryTable(summaries, latestPrice?.price_usd));
+      console.log(RealReturnAnalyzer.formatSummaryTable(summaries));
     } catch (error) {
       console.error('Summary failed:', error);
       process.exit(1);
@@ -578,6 +577,294 @@ program
     if (options.open) {
       const { exec } = require('child_process');
       exec(`open "${outputPath}"`);
+    }
+  });
+
+// Analyze protocol fee percentage from redemption events
+program
+  .command('redemption-fees')
+  .description('Analyze protocol fee % across all redemption events to detect fee rate changes')
+  .action(async () => {
+    const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
+    const db = new DatabaseClient(dbPath);
+
+    try {
+      await db.init();
+      const sqlDb = (db as any).db;
+
+      // Query all redemption events with amount > 0, ordered by timestamp
+      const stmt = sqlDb.prepare(`
+        SELECT timestamp, pair_address, amount, protocol_fee, tx_hash, block_number
+        FROM redemptions
+        WHERE CAST(amount AS REAL) > 0
+        ORDER BY timestamp ASC
+      `);
+
+      interface FeeEvent {
+        timestamp: number;
+        pair: string;
+        amount: bigint;
+        protocolFee: bigint;
+        feePct: number;
+        txHash: string;
+        block: number;
+      }
+
+      const events: FeeEvent[] = [];
+      while (stmt.step()) {
+        const row = stmt.getAsObject() as any;
+        const amount = BigInt(row.amount);
+        const fee = BigInt(row.protocol_fee);
+        // Use higher precision: fee * 1e18 / amount to avoid integer truncation
+        const feePct = Number(fee * 1000000n / amount) / 10000; // percentage
+        events.push({
+          timestamp: row.timestamp,
+          pair: row.pair_address,
+          amount,
+          protocolFee: fee,
+          feePct,
+          txHash: row.tx_hash,
+          block: row.block_number,
+        });
+      }
+      stmt.free();
+
+      if (events.length === 0) {
+        console.log('No redemption events found.');
+        return;
+      }
+
+      console.log(`\n=== Protocol Fee Analysis (${events.length} redemption events) ===\n`);
+
+      // Bucket into protocol-level regimes: 0.5%, 0.2%, 0.05% (with tolerance for rounding)
+      function bucketRate(pct: number): string {
+        if (pct >= 0.35) return '0.50%';
+        if (pct >= 0.10) return '0.20%';
+        return '0.05%';
+      }
+
+      // Detect regime changes
+      interface Regime {
+        rate: string;
+        firstSeen: number;
+        lastSeen: number;
+        count: number;
+        firstBlock: number;
+        firstTx: string;
+        medianPct: number[];
+      }
+
+      const regimes: Regime[] = [];
+      let currentBucket = '';
+
+      for (const e of events) {
+        const bucket = bucketRate(e.feePct);
+        if (bucket !== currentBucket) {
+          regimes.push({
+            rate: bucket,
+            firstSeen: e.timestamp,
+            lastSeen: e.timestamp,
+            count: 1,
+            firstBlock: e.block,
+            firstTx: e.txHash,
+            medianPct: [e.feePct],
+          });
+          currentBucket = bucket;
+        } else {
+          const last = regimes[regimes.length - 1];
+          last.lastSeen = e.timestamp;
+          last.count++;
+          last.medianPct.push(e.feePct);
+        }
+      }
+
+      // Merge consecutive same-bucket regimes (handle brief outlier flips)
+      const merged: Regime[] = [];
+      for (const r of regimes) {
+        const prev = merged[merged.length - 1];
+        if (prev && prev.rate === r.rate) {
+          prev.lastSeen = r.lastSeen;
+          prev.count += r.count;
+          prev.medianPct.push(...r.medianPct);
+        } else {
+          merged.push({ ...r, medianPct: [...r.medianPct] });
+        }
+      }
+
+      console.log('Protocol Fee Rate Regimes:');
+      console.log('-'.repeat(95));
+      console.log(
+        'Rate'.padStart(7),
+        '| Median'.padEnd(10),
+        '| From'.padEnd(15),
+        '| To'.padEnd(15),
+        '| Events'.padEnd(10),
+        '| First Block'.padEnd(14),
+        '| First Tx'
+      );
+      console.log('-'.repeat(95));
+
+      for (const r of merged) {
+        const sorted = r.medianPct.sort((a, b) => a - b);
+        const median = sorted[Math.floor(sorted.length / 2)];
+        const firstDate = new Date(r.firstSeen * 1000).toISOString().split('T')[0];
+        const lastDate = new Date(r.lastSeen * 1000).toISOString().split('T')[0];
+        console.log(
+          r.rate.padStart(7),
+          `| ${median.toFixed(3)}%`.padEnd(10),
+          `| ${firstDate}`.padEnd(15),
+          `| ${lastDate}`.padEnd(15),
+          `| ${r.count}`.padEnd(10),
+          `| ${r.firstBlock}`.padEnd(14),
+          `| ${r.firstTx.slice(0, 18)}...`
+        );
+      }
+
+      // Per-pair breakdown
+      const pairNames: Record<string, string> = {};
+      for (const p of Object.values(PAIRS)) {
+        pairNames[p.address.toLowerCase()] = p.name;
+      }
+
+      console.log('\nPer-Pair Event Counts by Regime:');
+      console.log('-'.repeat(80));
+
+      // Collect per-pair per-regime counts
+      const pairRegime = new Map<string, Map<string, number>>();
+      for (const e of events) {
+        const bucket = bucketRate(e.feePct);
+        const pair = e.pair.toLowerCase();
+        if (!pairRegime.has(pair)) pairRegime.set(pair, new Map());
+        const m = pairRegime.get(pair)!;
+        m.set(bucket, (m.get(bucket) || 0) + 1);
+      }
+
+      const rateLabels = ['0.50%', '0.20%', '0.05%'];
+      console.log('  ' + 'Pair'.padEnd(20) + rateLabels.map(r => r.padStart(10)).join(''));
+      console.log('-'.repeat(80));
+      for (const [pair, counts] of pairRegime) {
+        const name = pairNames[pair] || pair.slice(0, 12) + '...';
+        const cols = rateLabels.map(r => String(counts.get(r) || 0).padStart(10));
+        console.log('  ' + name.padEnd(20) + cols.join(''));
+      }
+
+      console.log('');
+
+    } catch (error) {
+      console.error('Analysis failed:', error);
+      process.exit(1);
+    } finally {
+      db.close();
+    }
+  });
+
+// Check which pairs are paused (borrowLimit == 0) via on-chain call
+program
+  .command('check-pause')
+  .description('Check which pairs are paused (borrowLimit == 0) via on-chain RPC call')
+  .action(async () => {
+    try {
+      if (!process.env.ETH_RPC_URL) {
+        console.error('Error: ETH_RPC_URL not set in environment');
+        process.exit(1);
+      }
+
+      const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
+      const db = new DatabaseClient(dbPath);
+      await db.init();
+
+      const { createRPCPairFetcherFromEnv } = await import('./fetchers/rpc-pair');
+      const fetcher = createRPCPairFetcherFromEnv(db);
+
+      console.log('\n=== Pair Pause Status (on-chain) ===');
+      console.log('='.repeat(70));
+
+      const results = await fetcher.checkAllPairsPauseStatus();
+      for (const r of results) {
+        if (r.paused === null) {
+          console.log(`  ${r.name.padEnd(18)} UNKNOWN  (call reverted — may not be a standard pair)`);
+        } else if (r.paused) {
+          console.log(`  ${r.name.padEnd(18)} PAUSED`);
+        } else {
+          const limitStr = ` (limit: ${(Number(r.borrowLimit!) / 1e18).toLocaleString(undefined, { maximumFractionDigits: 0 })} reUSD)`;
+          console.log(`  ${r.name.padEnd(18)} ACTIVE  ${limitStr}`);
+        }
+      }
+
+      const pausedCount = results.filter(r => r.paused === true).length;
+      const unknownCount = results.filter(r => r.paused === null).length;
+      console.log(`\n${pausedCount}/${results.length} paused${unknownCount > 0 ? `, ${unknownCount} unknown` : ''}\n`);
+
+      db.close();
+    } catch (error) {
+      console.error('Check failed:', error);
+      process.exit(1);
+    }
+  });
+
+// Check RSUP reward accrual status for all pairs via SimpleRewardStreamer
+program
+  .command('check-rewards')
+  .description('Check RSUP reward status for all pairs via on-chain SimpleRewardStreamer')
+  .action(async () => {
+    try {
+      if (!process.env.ETH_RPC_URL) {
+        console.error('Error: ETH_RPC_URL not set in environment');
+        process.exit(1);
+      }
+
+      const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
+      const db = new DatabaseClient(dbPath);
+      await db.init();
+
+      const { createRPCPairFetcherFromEnv } = await import('./fetchers/rpc-pair');
+      const fetcher = createRPCPairFetcherFromEnv(db);
+
+      console.log('\n=== RSUP Reward Status (on-chain SimpleRewardStreamer) ===');
+      console.log('='.repeat(85));
+
+      const status = await fetcher.checkAllPairsRewardStatus();
+
+      const ratePerDay = Number(status.rewardRate) / 1e18 * 86400;
+      const now = Math.floor(Date.now() / 1000);
+      const active = now < status.periodFinish;
+      const finishDate = new Date(status.periodFinish * 1000).toISOString().split('T')[0];
+
+      console.log(`  Reward rate:   ${ratePerDay.toFixed(2)} RSUP/day`);
+      console.log(`  Period finish: ${finishDate} (${active ? 'ACTIVE' : 'EXPIRED'})`);
+      console.log(`  Total weight:  ${(Number(status.totalWeight) / 1e18).toFixed(4)}`);
+      console.log('');
+      console.log(
+        '  ' +
+        'Pair'.padEnd(18) +
+        'Weight'.padStart(12) +
+        'Share'.padStart(8) +
+        'Earned RSUP'.padStart(16) +
+        '  Status'
+      );
+      console.log('  ' + '-'.repeat(62));
+
+      for (const p of status.pairs) {
+        const weightStr = (Number(p.weight) / 1e18).toFixed(4);
+        const earnedStr = (Number(p.earnedRSUP) / 1e18).toFixed(2);
+        const pctStr = `${p.weightPct.toFixed(1)}%`;
+        const accruing = p.weight > 0n && active;
+        const statusStr = accruing ? 'ACCRUING' : (p.weight === 0n ? 'NO WEIGHT' : 'PERIOD ENDED');
+        console.log(
+          '  ' +
+          p.name.padEnd(18) +
+          weightStr.padStart(12) +
+          pctStr.padStart(8) +
+          earnedStr.padStart(16) +
+          `  ${statusStr}`
+        );
+      }
+
+      console.log('');
+      db.close();
+    } catch (error) {
+      console.error('Check failed:', error);
+      process.exit(1);
     }
   });
 

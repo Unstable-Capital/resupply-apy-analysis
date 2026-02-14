@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Resupply Time Series Analysis</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, monospace;
+      background: #0d1117;
+      color: #c9d1d9;
+      padding: 24px;
+      margin: 0 auto;
+    }
+    h1 { color: #58a6ff; margin-bottom: 8px; font-size: 1.5rem; }
+    .subtitle { color: #8b949e; margin-bottom: 24px; font-size: 0.9rem; }
+    h2 { color: #f0f6fc; margin: 32px 0 16px; font-size: 1.2rem; border-bottom: 1px solid #21262d; padding-bottom: 8px; }
+    .chart-container { background: #161b22; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    canvas { width: 100% !important; }
+    .table-container { overflow-x: auto; margin-bottom: 32px; }
+    table { border-collapse: collapse; font-size: 0.75rem; font-family: 'SF Mono', 'Fira Code', monospace; }
+    th { background: #161b22; color: #8b949e; padding: 4px 6px; text-align: right; white-space: nowrap; border-bottom: 2px solid #30363d; }
+    th.row-header { text-align: left; min-width: 140px; position: sticky; left: 0; background: #161b22; z-index: 1; }
+    thead th { text-align: center; font-size: 0.7rem; }
+    tbody th { text-align: left; color: #8b949e; font-weight: 500; position: sticky; left: 0; background: #0d1117; z-index: 1; border-bottom: 1px solid #21262d; }
+    td { padding: 3px 6px; text-align: right; white-space: nowrap; border-bottom: 1px solid #21262d; font-size: 0.7rem; }
+    tr:hover td, tr:hover th { background: #161b22; }
+    .apy-row td, .apy-row-td { font-weight: 600; color: #22c55e; }
+    .apy-row th { color: #22c55e; }
+    .real-row td, .real-row-td { font-weight: 600; color: #58a6ff; }
+    .real-row th { color: #58a6ff; }
+  </style>
+</head>
+<body>
+  <h1>Resupply Time Series Analysis</h1>
+  <p class="subtitle">
+    Generated: 2026-02-14 &middot; Leverage: 13.3x &middot;
+    APY = Supply &times; 13.3 + (CRV + RSUP &minus; Borrow) &times; 12.3 &middot;
+    APY net redmpn = Supply &times; 13.3 + LevPrt &times; 12.3 &middot;
+    LevPrt = CRV + RSUP &minus; Borrow &minus; Redemption
+  </p>
+
+      <section>
+        <h2>sfrxUSD/crvUSD</h2>
+        <div class="chart-container">
+          <canvas id="chart-0"></canvas>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th class="row-header"></th>
+                <th>02-13</th><th>03-15</th><th>04-14</th><th>05-14</th><th>06-13</th><th>07-13</th><th>08-12</th><th>09-11</th><th>10-11</th><th>11-10</th><th>12-10</th><th>01-09</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th>Supply (%)</th>
+<td>0.0</td><td>2.3</td><td>2.2</td><td>3.4</td><td>3.9</td><td>4.8</td><td>5.8</td><td>5.5</td><td>5.6</td><td>6.3</td><td>5.5</td><td>6.8</td>
+          </tr>
+          <tr>
+            <th>CRV (%)</th>
+<td>0.0</td><td>5.8</td><td>1.0</td><td>0.1</td><td>0.0</td><td>0.5</td><td>0.5</td><td>0.7</td><td>0.4</td><td>0.0</td><td>0.0</td><td>0.6</td>
+          </tr>
+          <tr>
+            <th>RSUP (%)</th>
+<td>0.0</td><td>30.9</td><td>8.0</td><td>6.1</td><td>5.5</td><td>4.3</td><td>3.1</td><td>2.8</td><td>2.5</td><td>2.1</td><td>1.8</td><td>2.0</td>
+          </tr>
+          <tr>
+            <th>Borrow (%)</th>
+<td>3.0</td><td>2.9</td><td>2.3</td><td>3.4</td><td>2.6</td><td>4.5</td><td>4.1</td><td>3.9</td><td>3.6</td><td>3.7</td><td>3.2</td><td>3.3</td>
+          </tr>
+          <tr>
+            <th>Redmpn (%)</th>
+<td>0.0</td><td>26.3</td><td>2.6</td><td>11.7</td><td>15.9</td><td>2.5</td><td>4.9</td><td>7.3</td><td>8.7</td><td>5.4</td><td>3.5</td><td>3.2</td>
+          </tr>
+          <tr>
+            <th>LevPrt (%)</th>
+<td>-3.0</td><td>7.5</td><td>4.2</td><td>-8.9</td><td>-13.0</td><td>-2.2</td><td>-5.4</td><td>-7.7</td><td>-9.3</td><td>-6.9</td><td>-4.9</td><td>-3.9</td>
+          </tr>
+          <tr class="apy-row">
+            <th>APY (%)</th>
+<td class="apy-row-td">-37.3</td><td class="apy-row-td">445.6</td><td class="apy-row-td">111.7</td><td class="apy-row-td">79.5</td><td class="apy-row-td">86.9</td><td class="apy-row-td">67.9</td><td class="apy-row-td">71.1</td><td class="apy-row-td">68.1</td><td class="apy-row-td">67.2</td><td class="apy-row-td">65.1</td><td class="apy-row-td">55.0</td><td class="apy-row-td">80.9</td>
+          </tr>
+          <tr class="real-row">
+            <th>APY net redmpn (%)</th>
+<td class="real-row-td">-37.3</td><td class="real-row-td">121.7</td><td class="real-row-td">80.2</td><td class="real-row-td">-64.3</td><td class="real-row-td">-108.8</td><td class="real-row-td">36.8</td><td class="real-row-td">10.4</td><td class="real-row-td">-21.5</td><td class="real-row-td">-39.6</td><td class="real-row-td">-1.0</td><td class="real-row-td">12.3</td><td class="real-row-td">41.4</td>
+          </tr>
+          <tr>
+            <th>TotBorw (USD)</th>
+<td>0</td><td>4.2M</td><td>18.3M</td><td>26.4M</td><td>20.3M</td><td>17.0M</td><td>16.3M</td><td>13.6M</td><td>13.2M</td><td>11.1M</td><td>7.3M</td><td>5.0M</td>
+          </tr>
+          <tr>
+            <th>CrvTVL (USD)</th>
+<td>0</td><td>11.8M</td><td>21.6M</td><td>28.9M</td><td>21.5M</td><td>18.9M</td><td>17.7M</td><td>14.8M</td><td>14.1M</td><td>11.8M</td><td>8.1M</td><td>5.7M</td>
+          </tr>
+          <tr>
+            <th>RSUP Price (USD)</th>
+<td>0.1</td><td>2.3</td><td>2.2</td><td>2.3</td><td>1.6</td><td>1.4</td><td>1.0</td><td>0.8</td><td>0.6</td><td>0.3</td><td>0.3</td><td>0.3</td>
+          </tr>
+          <tr>
+            <th>FeeShr (%)</th>
+<td>0.0</td><td>20.3</td><td>23.6</td><td>24.1</td><td>23.5</td><td>24.1</td><td>21.5</td><td>19.8</td><td>26.1</td><td>30.8</td><td>21.7</td><td>15.3</td>
+          </tr>
+          <tr>
+            <th>Pts</th>
+<td>1</td><td>695</td><td>357</td><td>509</td><td>539</td><td>195</td><td>256</td><td>318</td><td>429</td><td>395</td><td>238</td><td>257</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <h2>sDOLA/crvUSD</h2>
+        <div class="chart-container">
+          <canvas id="chart-1"></canvas>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th class="row-header"></th>
+                <th>02-13</th><th>03-15</th><th>04-14</th><th>05-14</th><th>06-13</th><th>07-13</th><th>08-12</th><th>09-11</th><th>10-11</th><th>11-10</th><th>12-10</th><th>01-09</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th>Supply (%)</th>
+<td>0.0</td><td>0.0</td><td>2.1</td><td>2.5</td><td>4.5</td><td>5.1</td><td>6.2</td><td>5.7</td><td>6.1</td><td>4.3</td><td>3.1</td><td>3.5</td>
+          </tr>
+          <tr>
+            <th>CRV (%)</th>
+<td>0.0</td><td>0.0</td><td>3.4</td><td>1.2</td><td>0.1</td><td>0.0</td><td>1.2</td><td>1.1</td><td>0.6</td><td>2.1</td><td>2.0</td><td>1.2</td>
+          </tr>
+          <tr>
+            <th>RSUP (%)</th>
+<td>0.0</td><td>0.0</td><td>7.4</td><td>6.4</td><td>5.6</td><td>4.2</td><td>3.3</td><td>2.7</td><td>2.5</td><td>1.8</td><td>1.5</td><td>1.8</td>
+          </tr>
+          <tr>
+            <th>Borrow (%)</th>
+<td>0.0</td><td>0.0</td><td>2.3</td><td>3.4</td><td>2.8</td><td>4.4</td><td>4.1</td><td>3.8</td><td>3.5</td><td>3.1</td><td>2.6</td><td>2.8</td>
+          </tr>
+          <tr>
+            <th>Redmpn (%)</th>
+<td>0.0</td><td>0.0</td><td>0.9</td><td>10.3</td><td>18.5</td><td>2.3</td><td>4.9</td><td>6.3</td><td>9.4</td><td>6.1</td><td>3.5</td><td>3.5</td>
+          </tr>
+          <tr>
+            <th>LevPrt (%)</th>
+<td>0.0</td><td>0.0</td><td>7.5</td><td>-6.1</td><td>-15.5</td><td>-2.5</td><td>-4.6</td><td>-6.3</td><td>-9.8</td><td>-5.3</td><td>-2.6</td><td>-3.3</td>
+          </tr>
+          <tr class="apy-row">
+            <th>APY (%)</th>
+<td class="apy-row-td">0.0</td><td class="apy-row-td">0.0</td><td class="apy-row-td">131.5</td><td class="apy-row-td">84.5</td><td class="apy-row-td">97.1</td><td class="apy-row-td">65.7</td><td class="apy-row-td">86.8</td><td class="apy-row-td">75.9</td><td class="apy-row-td">76.7</td><td class="apy-row-td">67.5</td><td class="apy-row-td">52.5</td><td class="apy-row-td">48.0</td>
+          </tr>
+          <tr class="real-row">
+            <th>APY net redmpn (%)</th>
+<td class="real-row-td">0.0</td><td class="real-row-td">0.0</td><td class="real-row-td">119.9</td><td class="real-row-td">-42.1</td><td class="real-row-td">-130.0</td><td class="real-row-td">36.8</td><td class="real-row-td">26.1</td><td class="real-row-td">-1.2</td><td class="real-row-td">-38.9</td><td class="real-row-td">-7.1</td><td class="real-row-td">9.4</td><td class="real-row-td">5.0</td>
+          </tr>
+          <tr>
+            <th>TotBorw (USD)</th>
+<td>0</td><td>0</td><td>7.3M</td><td>19.9M</td><td>18.0M</td><td>15.2M</td><td>18.8M</td><td>26.1M</td><td>22.5M</td><td>21.1M</td><td>27.4M</td><td>27.8M</td>
+          </tr>
+          <tr>
+            <th>CrvTVL (USD)</th>
+<td>0</td><td>0</td><td>9.8M</td><td>23.5M</td><td>19.9M</td><td>17.0M</td><td>21.6M</td><td>29.2M</td><td>24.1M</td><td>23.3M</td><td>30.0M</td><td>30.0M</td>
+          </tr>
+          <tr>
+            <th>RSUP Price (USD)</th>
+<td>0.1</td><td>2.3</td><td>2.2</td><td>2.3</td><td>1.6</td><td>1.4</td><td>1.0</td><td>0.8</td><td>0.6</td><td>0.3</td><td>0.3</td><td>0.3</td>
+          </tr>
+          <tr>
+            <th>FeeShr (%)</th>
+<td>0.0</td><td>0.0</td><td>8.7</td><td>18.9</td><td>21.5</td><td>21.4</td><td>26.0</td><td>37.6</td><td>44.1</td><td>50.5</td><td>68.2</td><td>76.3</td>
+          </tr>
+          <tr>
+            <th>Pts</th>
+<td>0</td><td>0</td><td>197</td><td>536</td><td>687</td><td>284</td><td>459</td><td>655</td><td>610</td><td>928</td><td>1218</td><td>1167</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <h2>sUSDe/crvUSD</h2>
+        <div class="chart-container">
+          <canvas id="chart-2"></canvas>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th class="row-header"></th>
+                <th>02-13</th><th>03-15</th><th>04-14</th><th>05-14</th><th>06-13</th><th>07-13</th><th>08-12</th><th>09-11</th><th>10-11</th><th>11-10</th><th>12-10</th><th>01-09</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th>Supply (%)</th>
+<td>5.6</td><td>1.9</td><td>1.7</td><td>3.4</td><td>3.0</td><td>3.8</td><td>5.6</td><td>4.8</td><td>4.1</td><td>4.3</td><td>4.6</td><td>6.1</td>
+          </tr>
+          <tr>
+            <th>CRV (%)</th>
+<td>4.4</td><td>4.4</td><td>1.4</td><td>0.8</td><td>0.8</td><td>1.2</td><td>0.7</td><td>0.5</td><td>0.7</td><td>0.7</td><td>0.0</td><td>0.0</td>
+          </tr>
+          <tr>
+            <th>RSUP (%)</th>
+<td>0.0</td><td>28.6</td><td>8.2</td><td>6.5</td><td>5.5</td><td>4.3</td><td>3.2</td><td>2.7</td><td>2.2</td><td>1.7</td><td>1.6</td><td>2.2</td>
+          </tr>
+          <tr>
+            <th>Borrow (%)</th>
+<td>3.0</td><td>2.8</td><td>2.3</td><td>3.4</td><td>2.7</td><td>4.4</td><td>4.1</td><td>3.8</td><td>3.2</td><td>3.0</td><td>2.9</td><td>3.5</td>
+          </tr>
+          <tr>
+            <th>Redmpn (%)</th>
+<td>0.0</td><td>19.1</td><td>1.6</td><td>11.2</td><td>18.8</td><td>2.9</td><td>4.6</td><td>6.2</td><td>8.9</td><td>4.8</td><td>3.4</td><td>3.7</td>
+          </tr>
+          <tr>
+            <th>LevPrt (%)</th>
+<td>1.4</td><td>11.0</td><td>5.7</td><td>-7.4</td><td>-15.1</td><td>-1.9</td><td>-4.8</td><td>-6.7</td><td>-9.1</td><td>-5.4</td><td>-4.7</td><td>-5.0</td>
+          </tr>
+          <tr class="apy-row">
+            <th>APY (%)</th>
+<td class="apy-row-td">91.1</td><td class="apy-row-td">395.9</td><td class="apy-row-td">111.6</td><td class="apy-row-td">92.6</td><td class="apy-row-td">84.2</td><td class="apy-row-td">63.4</td><td class="apy-row-td">71.3</td><td class="apy-row-td">56.6</td><td class="apy-row-td">50.9</td><td class="apy-row-td">49.9</td><td class="apy-row-td">45.5</td><td class="apy-row-td">64.4</td>
+          </tr>
+          <tr class="real-row">
+            <th>APY net redmpn (%)</th>
+<td class="real-row-td">91.1</td><td class="real-row-td">160.6</td><td class="real-row-td">92.5</td><td class="real-row-td">-45.1</td><td class="real-row-td">-146.5</td><td class="real-row-td">27.5</td><td class="real-row-td">15.0</td><td class="real-row-td">-19.4</td><td class="real-row-td">-58.0</td><td class="real-row-td">-9.4</td><td class="real-row-td">3.8</td><td class="real-row-td">18.4</td>
+          </tr>
+          <tr>
+            <th>TotBorw (USD)</th>
+<td>0</td><td>3.8M</td><td>16.0M</td><td>30.7M</td><td>29.0M</td><td>25.7M</td><td>27.6M</td><td>19.1M</td><td>8.2M</td><td>3.8M</td><td>2.1M</td><td>1.7M</td>
+          </tr>
+          <tr>
+            <th>CrvTVL (USD)</th>
+<td>4.4M</td><td>8.8M</td><td>21.3M</td><td>37.4M</td><td>32.5M</td><td>30.0M</td><td>30.6M</td><td>21.2M</td><td>9.5M</td><td>5.1M</td><td>3.4M</td><td>3.0M</td>
+          </tr>
+          <tr>
+            <th>RSUP Price (USD)</th>
+<td>0.1</td><td>2.3</td><td>2.2</td><td>2.3</td><td>1.6</td><td>1.4</td><td>1.0</td><td>0.8</td><td>0.6</td><td>0.3</td><td>0.3</td><td>0.3</td>
+          </tr>
+          <tr>
+            <th>FeeShr (%)</th>
+<td>0.0</td><td>17.3</td><td>21.3</td><td>29.6</td><td>34.0</td><td>36.4</td><td>37.1</td><td>27.3</td><td>14.1</td><td>8.4</td><td>5.4</td><td>5.4</td>
+          </tr>
+          <tr>
+            <th>Pts</th>
+<td>1</td><td>573</td><td>314</td><td>667</td><td>617</td><td>362</td><td>559</td><td>520</td><td>300</td><td>166</td><td>111</td><td>150</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <h2>USDe/crvUSD</h2>
+        <div class="chart-container">
+          <canvas id="chart-3"></canvas>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th class="row-header"></th>
+                <th>02-13</th><th>03-15</th><th>04-14</th><th>05-14</th><th>06-13</th><th>07-13</th><th>08-12</th><th>09-11</th><th>10-11</th><th>11-10</th><th>12-10</th><th>01-09</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th>Supply (%)</th>
+<td>5.0</td><td>1.5</td><td>0.4</td><td>0.9</td><td>2.3</td><td>1.5</td><td>2.5</td><td>1.0</td><td>1.6</td><td>0.9</td><td>0.1</td><td>0.1</td>
+          </tr>
+          <tr>
+            <th>CRV (%)</th>
+<td>5.3</td><td>2.7</td><td>1.5</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td>
+          </tr>
+          <tr>
+            <th>RSUP (%)</th>
+<td>0.0</td><td>27.5</td><td>8.1</td><td>5.8</td><td>5.4</td><td>3.9</td><td>3.1</td><td>2.7</td><td>2.4</td><td>1.6</td><td>2.1</td><td>1.7</td>
+          </tr>
+          <tr>
+            <th>Borrow (%)</th>
+<td>3.0</td><td>2.8</td><td>2.3</td><td>3.4</td><td>2.8</td><td>4.7</td><td>4.1</td><td>3.8</td><td>3.5</td><td>2.8</td><td>2.5</td><td>2.9</td>
+          </tr>
+          <tr>
+            <th>Redmpn (%)</th>
+<td>0.0</td><td>32.8</td><td>1.6</td><td>12.1</td><td>37.7</td><td>39.9</td><td>76.2</td><td>96.8</td><td>13.3</td><td>7.4</td><td>0.8</td><td>0.0</td>
+          </tr>
+          <tr>
+            <th>LevPrt (%)</th>
+<td>2.2</td><td>-5.4</td><td>5.7</td><td>-9.7</td><td>-35.1</td><td>-40.6</td><td>-77.3</td><td>-97.9</td><td>-14.4</td><td>-8.6</td><td>-1.3</td><td>-1.2</td>
+          </tr>
+          <tr class="apy-row">
+            <th>APY (%)</th>
+<td class="apy-row-td">94.0</td><td class="apy-row-td">357.3</td><td class="apy-row-td">95.9</td><td class="apy-row-td">41.3</td><td class="apy-row-td">63.0</td><td class="apy-row-td">11.3</td><td class="apy-row-td">20.7</td><td class="apy-row-td">-0.4</td><td class="apy-row-td">7.6</td><td class="apy-row-td">-2.0</td><td class="apy-row-td">-4.6</td><td class="apy-row-td">-13.4</td>
+          </tr>
+          <tr class="real-row">
+            <th>APY net redmpn (%)</th>
+<td class="real-row-td">94.0</td><td class="real-row-td">-46.3</td><td class="real-row-td">76.2</td><td class="real-row-td">-107.6</td><td class="real-row-td">-401.0</td><td class="real-row-td">-479.3</td><td class="real-row-td">-917.1</td><td class="real-row-td">-1190.8</td><td class="real-row-td">-156.5</td><td class="real-row-td">-93.4</td><td class="real-row-td">-14.7</td><td class="real-row-td">-13.4</td>
+          </tr>
+          <tr>
+            <th>TotBorw (USD)</th>
+<td>0</td><td>2.4M</td><td>7.7M</td><td>8.3M</td><td>2.6M</td><td>615K</td><td>351K</td><td>143K</td><td>178K</td><td>122K</td><td>7K</td><td>666</td>
+          </tr>
+          <tr>
+            <th>CrvTVL (USD)</th>
+<td>1.9M</td><td>4.8M</td><td>10.0M</td><td>9.7M</td><td>3.5M</td><td>1.3M</td><td>968K</td><td>767K</td><td>451K</td><td>199K</td><td>63K</td><td>57K</td>
+          </tr>
+          <tr>
+            <th>RSUP Price (USD)</th>
+<td>0.1</td><td>2.3</td><td>2.2</td><td>2.3</td><td>1.6</td><td>1.4</td><td>1.0</td><td>0.8</td><td>0.6</td><td>0.3</td><td>0.3</td><td>0.3</td>
+          </tr>
+          <tr>
+            <th>FeeShr (%)</th>
+<td>0.0</td><td>10.6</td><td>10.1</td><td>7.2</td><td>3.0</td><td>0.8</td><td>0.5</td><td>0.2</td><td>0.3</td><td>0.3</td><td>0.0</td><td>0.0</td>
+          </tr>
+          <tr>
+            <th>Pts</th>
+<td>1</td><td>489</td><td>276</td><td>218</td><td>204</td><td>47</td><td>44</td><td>77</td><td>68</td><td>32</td><td>10</td><td>5</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <h2>WBTC/crvUSD</h2>
+        <div class="chart-container">
+          <canvas id="chart-4"></canvas>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th class="row-header"></th>
+                <th>02-13</th><th>03-15</th><th>04-14</th><th>05-14</th><th>06-13</th><th>07-13</th><th>08-12</th><th>09-11</th><th>10-11</th><th>11-10</th><th>12-10</th><th>01-09</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th>Supply (%)</th>
+<td>6.2</td><td>1.8</td><td>0.7</td><td>2.9</td><td>4.5</td><td>4.5</td><td>6.7</td><td>6.1</td><td>9.2</td><td>6.7</td><td>3.6</td><td>5.7</td>
+          </tr>
+          <tr>
+            <th>CRV (%)</th>
+<td>0.1</td><td>4.4</td><td>0.1</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td>
+          </tr>
+          <tr>
+            <th>RSUP (%)</th>
+<td>0.0</td><td>28.6</td><td>7.4</td><td>6.2</td><td>5.8</td><td>4.2</td><td>3.3</td><td>3.5</td><td>3.4</td><td>2.4</td><td>1.8</td><td>2.1</td>
+          </tr>
+          <tr>
+            <th>Borrow (%)</th>
+<td>3.0</td><td>2.9</td><td>2.3</td><td>3.4</td><td>2.9</td><td>4.5</td><td>4.3</td><td>5.2</td><td>4.9</td><td>4.0</td><td>3.1</td><td>3.5</td>
+          </tr>
+          <tr>
+            <th>Redmpn (%)</th>
+<td>0.0</td><td>47.3</td><td>2.6</td><td>14.5</td><td>17.7</td><td>3.6</td><td>5.9</td><td>19.8</td><td>18.8</td><td>6.7</td><td>3.1</td><td>3.6</td>
+          </tr>
+          <tr>
+            <th>LevPrt (%)</th>
+<td>-3.0</td><td>-17.2</td><td>2.6</td><td>-11.7</td><td>-14.8</td><td>-3.9</td><td>-6.9</td><td>-21.4</td><td>-20.3</td><td>-8.3</td><td>-4.4</td><td>-5.0</td>
+          </tr>
+          <tr class="apy-row">
+            <th>APY (%)</th>
+<td class="apy-row-td">45.4</td><td class="apy-row-td">395.2</td><td class="apy-row-td">73.4</td><td class="apy-row-td">72.7</td><td class="apy-row-td">95.9</td><td class="apy-row-td">55.8</td><td class="apy-row-td">77.4</td><td class="apy-row-td">60.5</td><td class="apy-row-td">104.9</td><td class="apy-row-td">69.8</td><td class="apy-row-td">32.3</td><td class="apy-row-td">58.3</td>
+          </tr>
+          <tr class="real-row">
+            <th>APY net redmpn (%)</th>
+<td class="real-row-td">45.4</td><td class="real-row-td">-186.5</td><td class="real-row-td">42.0</td><td class="real-row-td">-105.3</td><td class="real-row-td">-122.1</td><td class="real-row-td">11.8</td><td class="real-row-td">5.2</td><td class="real-row-td">-183.1</td><td class="real-row-td">-126.4</td><td class="real-row-td">-12.4</td><td class="real-row-td">-6.4</td><td class="real-row-td">14.0</td>
+          </tr>
+          <tr>
+            <th>TotBorw (USD)</th>
+<td>0</td><td>4.8M</td><td>12.9M</td><td>10.2M</td><td>7.7M</td><td>6.3M</td><td>4.8M</td><td>3.8M</td><td>3.7M</td><td>2.2M</td><td>1.0M</td><td>435K</td>
+          </tr>
+          <tr>
+            <th>CrvTVL (USD)</th>
+<td>2.1M</td><td>10.6M</td><td>15.7M</td><td>12.3M</td><td>9.6M</td><td>7.5M</td><td>6.3M</td><td>5.6M</td><td>5.3M</td><td>3.8M</td><td>1.8M</td><td>842K</td>
+          </tr>
+          <tr>
+            <th>RSUP Price (USD)</th>
+<td>0.1</td><td>2.3</td><td>2.2</td><td>2.3</td><td>1.6</td><td>1.4</td><td>1.0</td><td>0.8</td><td>0.6</td><td>0.3</td><td>0.3</td><td>0.3</td>
+          </tr>
+          <tr>
+            <th>FeeShr (%)</th>
+<td>0.0</td><td>21.8</td><td>15.4</td><td>9.4</td><td>9.4</td><td>8.7</td><td>6.8</td><td>7.0</td><td>9.7</td><td>7.2</td><td>3.1</td><td>1.4</td>
+          </tr>
+          <tr>
+            <th>Pts</th>
+<td>1</td><td>829</td><td>177</td><td>249</td><td>253</td><td>217</td><td>135</td><td>213</td><td>288</td><td>218</td><td>211</td><td>130</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <h2>WETH/crvUSD</h2>
+        <div class="chart-container">
+          <canvas id="chart-5"></canvas>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th class="row-header"></th>
+                <th>02-13</th><th>03-15</th><th>04-14</th><th>05-14</th><th>06-13</th><th>07-13</th><th>08-12</th><th>09-11</th><th>10-11</th><th>11-10</th><th>12-10</th><th>01-09</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th>Supply (%)</th>
+<td>11.0</td><td>1.7</td><td>0.0</td><td>1.5</td><td>3.3</td><td>5.2</td><td>6.1</td><td>7.0</td><td>4.8</td><td>3.5</td><td>1.9</td><td>3.1</td>
+          </tr>
+          <tr>
+            <th>CRV (%)</th>
+<td>0.0</td><td>4.2</td><td>0.1</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td>
+          </tr>
+          <tr>
+            <th>RSUP (%)</th>
+<td>0.0</td><td>28.6</td><td>7.5</td><td>5.7</td><td>5.5</td><td>4.4</td><td>3.6</td><td>3.4</td><td>2.4</td><td>2.0</td><td>1.8</td><td>1.8</td>
+          </tr>
+          <tr>
+            <th>Borrow (%)</th>
+<td>3.0</td><td>2.9</td><td>2.3</td><td>3.5</td><td>2.7</td><td>4.5</td><td>4.7</td><td>4.7</td><td>3.6</td><td>3.7</td><td>2.7</td><td>2.9</td>
+          </tr>
+          <tr>
+            <th>Redmpn (%)</th>
+<td>0.0</td><td>19.1</td><td>0.9</td><td>9.7</td><td>23.4</td><td>2.6</td><td>4.5</td><td>6.4</td><td>9.4</td><td>6.2</td><td>3.6</td><td>3.4</td>
+          </tr>
+          <tr>
+            <th>LevPrt (%)</th>
+<td>-3.0</td><td>10.9</td><td>4.4</td><td>-7.5</td><td>-20.5</td><td>-2.7</td><td>-5.6</td><td>-7.7</td><td>-10.6</td><td>-7.9</td><td>-4.5</td><td>-4.4</td>
+          </tr>
+          <tr class="apy-row">
+            <th>APY (%)</th>
+<td class="apy-row-td">109.0</td><td class="apy-row-td">390.8</td><td class="apy-row-td">65.3</td><td class="apy-row-td">47.7</td><td class="apy-row-td">78.2</td><td class="apy-row-td">67.9</td><td class="apy-row-td">67.8</td><td class="apy-row-td">76.2</td><td class="apy-row-td">48.6</td><td class="apy-row-td">25.2</td><td class="apy-row-td">13.4</td><td class="apy-row-td">28.3</td>
+          </tr>
+          <tr class="real-row">
+            <th>APY net redmpn (%)</th>
+<td class="real-row-td">109.0</td><td class="real-row-td">156.1</td><td class="real-row-td">54.7</td><td class="real-row-td">-72.0</td><td class="real-row-td">-209.1</td><td class="real-row-td">36.1</td><td class="real-row-td">12.1</td><td class="real-row-td">-2.4</td><td class="real-row-td">-67.2</td><td class="real-row-td">-51.1</td><td class="real-row-td">-30.6</td><td class="real-row-td">-13.3</td>
+          </tr>
+          <tr>
+            <th>TotBorw (USD)</th>
+<td>0</td><td>4.0M</td><td>10.8M</td><td>7.6M</td><td>3.6M</td><td>3.3M</td><td>3.1M</td><td>2.8M</td><td>1.4M</td><td>481K</td><td>191K</td><td>192K</td>
+          </tr>
+          <tr>
+            <th>CrvTVL (USD)</th>
+<td>4.7M</td><td>11.0M</td><td>12.7M</td><td>8.7M</td><td>4.0M</td><td>3.9M</td><td>3.6M</td><td>3.7M</td><td>2.1M</td><td>1.1M</td><td>638K</td><td>465K</td>
+          </tr>
+          <tr>
+            <th>RSUP Price (USD)</th>
+<td>0.1</td><td>2.3</td><td>2.2</td><td>2.3</td><td>1.6</td><td>1.4</td><td>1.0</td><td>0.8</td><td>0.6</td><td>0.3</td><td>0.3</td><td>0.3</td>
+          </tr>
+          <tr>
+            <th>FeeShr (%)</th>
+<td>0.0</td><td>17.9</td><td>13.1</td><td>6.5</td><td>4.2</td><td>4.8</td><td>4.8</td><td>4.9</td><td>2.6</td><td>1.3</td><td>0.6</td><td>0.5</td>
+          </tr>
+          <tr>
+            <th>Pts</th>
+<td>1</td><td>619</td><td>177</td><td>233</td><td>182</td><td>158</td><td>129</td><td>190</td><td>89</td><td>39</td><td>46</td><td>75</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <h2>wstETH/crvUSD</h2>
+        <div class="chart-container">
+          <canvas id="chart-6"></canvas>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th class="row-header"></th>
+                <th>02-13</th><th>03-15</th><th>04-14</th><th>05-14</th><th>06-13</th><th>07-13</th><th>08-12</th><th>09-11</th><th>10-11</th><th>11-10</th><th>12-10</th><th>01-09</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th>Supply (%)</th>
+<td>9.5</td><td>1.1</td><td>0.7</td><td>2.8</td><td>4.7</td><td>4.8</td><td>6.6</td><td>6.5</td><td>6.9</td><td>5.1</td><td>2.9</td><td>2.7</td>
+          </tr>
+          <tr>
+            <th>CRV (%)</th>
+<td>0.2</td><td>3.2</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td>
+          </tr>
+          <tr>
+            <th>RSUP (%)</th>
+<td>0.0</td><td>27.1</td><td>7.7</td><td>6.1</td><td>5.8</td><td>4.2</td><td>3.4</td><td>3.4</td><td>3.1</td><td>2.0</td><td>1.6</td><td>1.9</td>
+          </tr>
+          <tr>
+            <th>Borrow (%)</th>
+<td>3.0</td><td>2.8</td><td>2.3</td><td>3.4</td><td>3.0</td><td>4.7</td><td>4.8</td><td>4.9</td><td>6.8</td><td>4.6</td><td>2.9</td><td>3.0</td>
+          </tr>
+          <tr>
+            <th>Redmpn (%)</th>
+<td>0.0</td><td>31.9</td><td>2.8</td><td>16.6</td><td>37.8</td><td>3.6</td><td>6.7</td><td>14.3</td><td>21.1</td><td>7.2</td><td>3.9</td><td>3.3</td>
+          </tr>
+          <tr>
+            <th>LevPrt (%)</th>
+<td>-2.9</td><td>-4.4</td><td>2.5</td><td>-13.9</td><td>-35.0</td><td>-4.1</td><td>-8.1</td><td>-15.8</td><td>-24.8</td><td>-9.7</td><td>-5.2</td><td>-4.4</td>
+          </tr>
+          <tr class="apy-row">
+            <th>APY (%)</th>
+<td class="apy-row-td">90.6</td><td class="apy-row-td">353.3</td><td class="apy-row-td">75.2</td><td class="apy-row-td">69.2</td><td class="apy-row-td">97.6</td><td class="apy-row-td">58.7</td><td class="apy-row-td">70.1</td><td class="apy-row-td">67.9</td><td class="apy-row-td">45.4</td><td class="apy-row-td">36.6</td><td class="apy-row-td">23.7</td><td class="apy-row-td">22.2</td>
+          </tr>
+          <tr class="real-row">
+            <th>APY net redmpn (%)</th>
+<td class="real-row-td">90.6</td><td class="real-row-td">-39.3</td><td class="real-row-td">40.5</td><td class="real-row-td">-134.6</td><td class="real-row-td">-367.5</td><td class="real-row-td">14.0</td><td class="real-row-td">-12.8</td><td class="real-row-td">-108.4</td><td class="real-row-td">-213.8</td><td class="real-row-td">-51.5</td><td class="real-row-td">-24.6</td><td class="real-row-td">-18.7</td>
+          </tr>
+          <tr>
+            <th>TotBorw (USD)</th>
+<td>0</td><td>2.8M</td><td>6.3M</td><td>4.8M</td><td>3.5M</td><td>2.8M</td><td>2.3M</td><td>1.8M</td><td>1.3M</td><td>598K</td><td>343K</td><td>346K</td>
+          </tr>
+          <tr>
+            <th>CrvTVL (USD)</th>
+<td>308K</td><td>4.2M</td><td>7.1M</td><td>5.3M</td><td>4.0M</td><td>3.2M</td><td>2.7M</td><td>2.3M</td><td>1.7M</td><td>1.0M</td><td>765K</td><td>684K</td>
+          </tr>
+          <tr>
+            <th>RSUP Price (USD)</th>
+<td>0.1</td><td>2.3</td><td>2.2</td><td>2.3</td><td>1.6</td><td>1.4</td><td>1.0</td><td>0.8</td><td>0.6</td><td>0.3</td><td>0.3</td><td>0.3</td>
+          </tr>
+          <tr>
+            <th>FeeShr (%)</th>
+<td>0.0</td><td>12.1</td><td>7.8</td><td>4.3</td><td>4.3</td><td>3.8</td><td>3.3</td><td>3.2</td><td>3.0</td><td>1.6</td><td>0.9</td><td>1.0</td>
+          </tr>
+          <tr>
+            <th>Pts</th>
+<td>1</td><td>578</td><td>71</td><td>143</td><td>196</td><td>112</td><td>133</td><td>168</td><td>176</td><td>70</td><td>61</td><td>100</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+  <script>
+    const chartData = [{"pairName":"sfrxUSD/crvUSD","labels":["2025-02-13","2025-03-15","2025-04-14","2025-05-14","2025-06-13","2025-07-13","2025-08-12","2025-09-11","2025-10-11","2025-11-10","2025-12-10","2026-01-09"],"supplyAPY":[0,2.255288,2.1837266666666664,3.3604166666666666,3.8737700000000004,4.810289999999999,5.820996666666665,5.52052,5.627253333333335,6.34395,5.4524799999999995,6.761012903225807],"crvRewardAPY":[0,5.7634000000000025,1.043219,0.14591399999999996,0.03588366666666667,0.48912766666666674,0.5419366666666666,0.666605,0.41134366666666666,0.04645333333333333,0.004227666666666667,0.5872551612903225],"rsupEmissionsAPY":[0,30.88005364542673,8.00305651460419,6.121409191690887,5.4757073816674335,4.282149502778281,3.0856783648883424,2.762411557900298,2.538654107897338,2.0783898367208598,1.786630951720088,2.026753384737203],"borrowAPY":[3.03330493667232,2.8508800515178305,2.3271452115964846,3.4337820928562532,2.6331830609382854,4.450277087481956,4.1393314938838,3.8598674089589404,3.5753447142735517,3.6908198301705317,3.215183252477804,3.3478717405428173],"redemptionLossRate":[0,26.332901423828893,2.560434429894809,11.694260636934073,15.91633747100002,2.5300208174539818,4.933236266171481,7.285392029457361,8.676465923490717,5.37549013501576,3.474256997629954,3.211736662612563],"leveragedPortionAPY":[-3.03330493667232,7.459672170080005,4.158695873112897,-8.860719538099438,-13.037929483604206,-2.20902073549099,-5.444952728500272,-7.716242880516003,-9.301812863200265,-6.941466795132098,-4.898581631721004,-3.945599857127855],"apyNoRedemption":[-37.30965072106954,445.6439856050795,111.68886739366145,79.54609718233267,86.92555924496853,67.92515800814479,71.12514318002252,68.12345053197872,67.15070197490593,65.11302208056904,54.998791000680086,80.89495432036514],"realAPY":[-37.30965072106954,121.74929809198406,80.19552390595531,-64.29330865195644,-108.84539164833174,36.80590195346082,10.44633710611329,-21.486871430346824,-39.56982888402992,-1.005506580124802,12.265429929831647,41.39059337023061]},{"pairName":"sDOLA/crvUSD","labels":["2025-02-13","2025-03-15","2025-04-14","2025-05-14","2025-06-13","2025-07-13","2025-08-12","2025-09-11","2025-10-11","2025-11-10","2025-12-10","2026-01-09"],"supplyAPY":[0,0,2.070839285714286,2.5178633333333327,4.519029999999999,5.126393333333334,6.202959999999999,5.717199999999999,6.10111,4.334956666666667,3.115863333333333,3.4640387096774194],"crvRewardAPY":[0,0,3.4141364285714277,1.202184333333333,0.1338209999999999,0.00005166666666666666,1.1901639999999998,1.0508576666666665,0.586025,2.0982806666666667,2.0403086666666668,1.1816029032258064],"rsupEmissionsAPY":[0,0,7.37410231970468,6.370719606208314,5.631147842697913,4.2443487534514714,3.250499778083445,2.739529444462159,2.516928793556866,1.7912236183277839,1.500502946102023,1.8163118731082033],"borrowAPY":[0,0,2.3357560272400155,3.4258574009854645,2.7571688322094086,4.444259852238597,4.091596003924779,3.802877027571708,3.4645522667687634,3.0881642909259477,2.6443337129024647,2.8426099269778935],"redemptionLossRate":[0,0,0.9444094070469866,10.296026128458502,18.466550058845456,2.349035295981583,4.9383188169846,6.263642194816921,9.3995738579423,6.069733781728792,3.498618311254953,3.4948776040179097],"leveragedPortionAPY":[0,0,7.5080733139891045,-6.14897958990232,-15.458750048356952,-2.5488947281020415,-4.589251042825934,-6.276132111259804,-9.761172331154198,-5.268393787660289,-2.602140411388728,-3.3395727546617935],"apyNoRedemption":[0,0,131.50769996874394,84.49625475757438,97.09903912900859,65.7227603182517,86.79290162215158,75.88513402775254,76.69710177949368,67.51140559370926,52.4676605016879,47.98196448578991],"realAPY":[0,0,119.891464262066,-42.14486662246521,-130.03952659479054,36.82962617767822,26.051580173241,-1.1576649684955953,-38.91765667319663,-7.146319921554884,9.434655273251977,4.994969956369616]},{"pairName":"sUSDe/crvUSD","labels":["2025-02-13","2025-03-15","2025-04-14","2025-05-14","2025-06-13","2025-07-13","2025-08-12","2025-09-11","2025-10-11","2025-11-10","2025-12-10","2026-01-09"],"supplyAPY":[5.577296666666667,1.8812266666666668,1.6694033333333336,3.404446666666666,2.9759333333333324,3.828066666666667,5.573263333333334,4.7575433333333335,4.081316666666667,4.322559999999999,4.613596666666667,6.0531129032258075],"crvRewardAPY":[4.406553000000001,4.372931666666668,1.3611093333333328,0.8176076666666664,0.7608926666666666,1.156906333333333,0.6955790000000001,0.539588,0.7265666666666666,0.673829,0.007982666666666667,0],"rsupEmissionsAPY":[0,28.576508433337295,8.232456782190637,6.469972381569904,5.52581231323739,4.277263241254172,3.155932670766168,2.7089870716785636,2.2125132570042236,1.668162154646658,1.5793855451288985,2.16767926148786],"borrowAPY":[3.03330493667232,2.7985130826451354,2.328301304766265,3.437588469987485,2.6617577714251093,4.417743460844325,4.079043683243656,3.7918277756222323,3.21520914258451,2.95906350328735,2.8738703535712466,3.480104325842953],"redemptionLossRate":[0,19.125762299013527,1.5514997970561217,11.201785510133721,18.756374769588803,2.9197904405663833,4.580709232936608,6.177809914749943,8.852743557707976,4.822951959963174,3.3910486755518887,3.735974130076458],"leveragedPortionAPY":[1.3732480633276807,11.025164718345298,5.7137650137015825,-7.351793931884636,-15.131427561109856,-1.903364326823204,-4.808241245414097,-6.721062618693612,-9.128872776621595,-5.440024308603865,-4.67755081732757,-5.048399194431552],"apyNoRedemption":[91.06899684559716,395.8767169801802,111.5658215056531,92.63403707913042,84.16676399762437,63.41532786570778,71.32575857986025,56.59331807482621,50.88512227402915,49.90005811171949,45.53685932282579,64.3635733213356],"realAPY":[91.06899684559716,160.62984070231386,92.48237400186281,-45.14792469551436,-146.53664566831793,27.50190544674126,14.983035014739954,-19.393743876598094,-58.003623485778945,-9.422250995827547,3.8269606135375582,18.411091521395157]},{"pairName":"USDe/crvUSD","labels":["2025-02-13","2025-03-15","2025-04-14","2025-05-14","2025-06-13","2025-07-13","2025-08-12","2025-09-11","2025-10-11","2025-11-10","2025-12-10","2026-01-09"],"supplyAPY":[4.999806666666666,1.5022033333333331,0.4179133333333334,0.9085700000000003,2.341536666666666,1.5483133333333339,2.53451,0.95749,1.5942900000000002,0.9276466666666667,0.09444333333333334,0.1088],"crvRewardAPY":[5.270697333333334,2.7011243333333335,1.5317706666666668,0.040391333333333335,0,0,0,0,0,0,0,0],"rsupEmissionsAPY":[0,27.525736015518827,8.138192988051145,5.780561811920488,5.35364484876365,3.900453893506517,3.0728798681961704,2.6950946801726707,2.3939793507935967,1.6477141309954608,2.066651783358381,1.6879923785323845],"borrowAPY":[3.03330493667232,2.8003141964642473,2.3279214898440923,3.443972951819503,2.761235282115877,4.655401692544256,4.131671063474896,3.763785552115617,3.497004906467706,2.8142110798466033,2.54118354010663,2.896673158331307],"redemptionLossRate":[0,32.81363706704634,1.5949646435680975,12.10763782810541,37.72915343325264,39.890007471734236,76.23879773359319,96.78224676597064,13.344286444486752,7.429461374383339,0.8218922599003253,0],"leveragedPortionAPY":[2.2373923966610136,-5.38709091465843,5.747077521305622,-9.730657634671093,-35.13674386660487,-40.64495527077197,-77.29758892887192,-97.85093763791359,-14.44731200016086,-8.595958323234482,-1.296424016648574,-1.2086807797989225],"apyNoRedemption":[94.01735514559714,357.3258220077047,95.86536596128009,41.32083737924212,63.02907533643426,11.306709405169151,20.685851298071675,-0.4102807248982412,7.6368426652084604,-2.0102118042023847,-4.580644274670126,-13.419733591526748],"realAPY":[94.01735514559714,-46.28191391696535,76.24730084539249,-107.60310790645444,-401.0395118925733,-479.34038249716195,-917.0513608251247,-1190.8319159463372,-156.49788060197858,-93.39258670911748,-14.689919071444129,-13.419733591526748]},{"pairName":"WBTC/crvUSD","labels":["2025-02-13","2025-03-15","2025-04-14","2025-05-14","2025-06-13","2025-07-13","2025-08-12","2025-09-11","2025-10-11","2025-11-10","2025-12-10","2026-01-09"],"supplyAPY":[6.169490000000001,1.8439333333333334,0.7220733333333332,2.9362666666666666,4.5200700000000005,4.474540000000001,6.739566666666666,6.062023333333333,9.227326666666668,6.743223333333335,3.586246666666666,5.671358064516131],"crvRewardAPY":[0.055149666666666666,4.430989,0.08548166666666664,0,0,0,0,0,0,0,0.004126666666666667,0],"rsupEmissionsAPY":[0,28.60540486590536,7.433069143002063,6.167191192662993,5.783141798643811,4.199269001829768,3.3269188672519574,3.518807801516806,3.4179925255467243,2.41174248069388,1.808186716730618,2.139047603456935],"borrowAPY":[3.03330493667232,2.897105113995085,2.329456872459407,3.434517720296297,2.8729804346968657,4.499787484249161,4.325795962483204,5.153413636564524,4.870899641336313,4.029072576260837,3.0612204084970713,3.5330472009631166],"redemptionLossRate":[0,47.29759271654833,2.5570402510168067,14.46502450736542,17.722928867621423,3.5804833696292837,5.865257701062521,19.804636218785966,18.803615522762797,6.684756138321379,3.148723204744064,3.5979090701945715],"leveragedPortionAPY":[-2.978155270005653,-17.158303964638055,2.6320536861925166,-11.732351034998725,-14.812767503674477,-3.8810018520486773,-6.864134796293767,-21.439242053833684,-20.256522638552386,-8.302086233888335,-4.39763022984385,-4.991908667700754],"apyNoRedemption":[45.42290717893047,395.23756498182973,73.429430761008,72.66423037677703,95.91191577654743,55.81500466624148,77.35004839532233,60.5192585622464,104.85268714245476,69.79171015785978,32.335524257939284,58.28286720873851],"realAPY":[45.42290717893047,-186.52282543171475,41.97783567350129,-105.25557106381765,-122.08010929519607,11.775059219801285,5.207378672253327,-183.077766928821,-126.43178378752768,-12.430790343493186,-6.3937711604127045,14.028585645345274]},{"pairName":"WETH/crvUSD","labels":["2025-02-13","2025-03-15","2025-04-14","2025-05-14","2025-06-13","2025-07-13","2025-08-12","2025-09-11","2025-10-11","2025-11-10","2025-12-10","2026-01-09"],"supplyAPY":[10.999993333333334,1.6966299999999999,0.04072,1.5049766666666669,3.2729399999999997,5.20281,6.118496666666667,6.986886666666665,4.760233333333335,3.4877200000000004,1.8578199999999994,3.0966419354838712],"crvRewardAPY":[0,4.223838333333332,0.10738,0,0,0,0,0,0,0,0,0],"rsupEmissionsAPY":[0,28.59888228983145,7.487438698116835,5.710194796611924,5.513515998151175,4.416775853104814,3.611341779157235,3.376484035153835,2.3985693119737554,2.0063114484541944,1.759817281832382,1.8230941226635564],"borrowAPY":[3.03330493667232,2.882192449763342,2.327655428235217,3.4583764191202913,2.697364451045875,4.520607164744161,4.711756678864536,4.738431985777338,3.5957741883859016,3.732811109165331,2.676042770729967,2.870678594234005],"redemptionLossRate":[0,19.08081686478872,0.866493740161256,9.730120539601995,23.353516115878882,2.5910595002054393,4.534951970106671,6.386749288102534,9.417085876717124,6.199693073734203,3.5788229163333574,3.3827722839468666],"leveragedPortionAPY":[-3.03330493667232,10.859711308612724,4.4006695297203615,-7.478302162110362,-20.537364568773583,-2.694890811844786,-5.635366869813972,-7.748697238726037,-10.61429075312927,-7.926192734445339,-4.495048405230943,-4.430356755517315],"apyNoRedemption":[108.9902606122638,390.8336755328378,65.32768421954391,47.71355570981376,78.16876602939519,67.92024786683605,67.84090240026687,76.17363287399755,48.58548335346396,25.150730173253027,13.439432486559694,28.300048741618973],"realAPY":[108.9902606122638,156.1396280959365,54.66981121556045,-71.96692692729079,-209.0794821959151,36.05021601430914,12.060993167954805,-2.383383369663619,-67.24467293015667,-51.105494633677665,-30.580089384340607,-13.308050350927488]},{"pairName":"wstETH/crvUSD","labels":["2025-02-13","2025-03-15","2025-04-14","2025-05-14","2025-06-13","2025-07-13","2025-08-12","2025-09-11","2025-10-11","2025-11-10","2025-12-10","2026-01-09"],"supplyAPY":[9.463913333333334,1.1385999999999998,0.6957500000000002,2.778243333333334,4.734710000000001,4.824103333333334,6.566086666666666,6.488316666666665,6.882453333333334,5.070610000000001,2.928263333333333,2.665329032258064],"crvRewardAPY":[0.16721833333333336,3.1884743333333327,0.007915333333333333,0.010757666666666669,0.011426333333333335,0.022112333333333335,0.019374,0.019698999999999998,0.018612000000000004,0.023580666666666673,0.028824666666666665,0.02790451612903226],"rsupEmissionsAPY":[0,27.11448989246191,7.677896574866387,6.058647440796627,5.838702311961484,4.2118714481065345,3.3849105394659413,3.3962746158404715,3.0517771330400474,2.0300844837577117,1.6213874339647865,1.8620676208507732],"borrowAPY":[3.03330493667232,2.809056011469268,2.328348649779481,3.444613967894001,3.0343603897587723,4.681118274690335,4.802911229339087,4.907969589416656,6.8181322968773035,4.562433668521583,2.8863110901370823,2.964210812523201],"redemptionLossRate":[0,31.921925934204776,2.8154127507059923,16.571377398824005,37.81656287840409,3.6336819318035896,6.739952493618107,14.336080245390859,21.075333803520657,7.164486842720185,3.9293091230637955,3.325669895228023],"leveragedPortionAPY":[-2.8660866033389865,-4.428017719878799,2.542050507714247,-13.946586259254712,-35.00079462286805,-4.080816425054056,-8.138579183491252,-15.828076218967043,-24.823076967357913,-9.67325536081739,-5.165408112569425,-4.3999085707714185],"apyNoRedemption":[90.6171821122638,353.3184510362095,75.15027307856896,69.23556735003565,97.60559254309337,58.6608200663526,70.12584438122697,67.94306119167958,45.4393884181351,36.5812602274044,23.741884762414095,22.23574041984849],"realAPY":[90.6171821122638,-39.32123795450923,40.520696244885244,-134.59237465549964,-367.538130861277,13.96653230516845,-12.77557129027575,-108.39072582662799,-213.787217365169,-51.541927938053874,-24.588617451270594,-18.669999291456193]}];
+    const leverage = 13.3;
+    const feeChangeDates = [{"date":"2025-07-17","label":"Fee 0.5%→0.2%"},{"date":"2026-02-07","label":"Fee 0.2%→0.05%"}];
+
+    const lineConfigs = [
+      { key: 'supplyAPY',          label: 'Supply',          color: '#3b82f6', dash: [], width: 1.5 },
+      { key: 'crvRewardAPY',       label: 'CRV',             color: '#22c55e', dash: [], width: 1.5 },
+      { key: 'rsupEmissionsAPY',   label: 'RSUP',            color: '#a855f7', dash: [], width: 1.5 },
+      { key: 'borrowAPY',          label: 'Borrow',          color: '#ef4444', dash: [], width: 1.5 },
+      { key: 'redemptionLossRate', label: 'Redemption',      color: '#f97316', dash: [], width: 1.5 },
+      { key: 'leveragedPortionAPY',label: 'LevPrt',          color: '#6b7280', dash: [5, 5], width: 1.5 },
+      { key: 'apyNoRedemption',    label: 'APY',             color: '#22c55e', dash: [], width: 2.5 },
+      { key: 'realAPY',            label: 'APY net redmpn',  color: '#58a6ff', dash: [], width: 2.5 },
+    ];
+
+    chartData.forEach((ds, i) => {
+      const ctx = document.getElementById('chart-' + i).getContext('2d');
+
+      // Build annotation lines for fee change dates that fall within chart range
+      const annotations = {};
+      feeChangeDates.forEach((fc, j) => {
+        const idx = ds.labels.indexOf(fc.date);
+        // Find closest label if exact date not in labels
+        let labelIdx = idx;
+        if (labelIdx === -1) {
+          for (let k = 0; k < ds.labels.length; k++) {
+            if (ds.labels[k] >= fc.date) { labelIdx = k; break; }
+          }
+          // If date falls after last label but within the chart period, snap to last label
+          if (labelIdx === -1 && ds.labels.length > 0 && fc.date > ds.labels[ds.labels.length - 1]) {
+            labelIdx = ds.labels.length - 1;
+          }
+        }
+        if (labelIdx >= 0 && labelIdx < ds.labels.length) {
+          annotations['feeChange' + j] = {
+            type: 'line',
+            xMin: labelIdx,
+            xMax: labelIdx,
+            borderColor: '#f59e0b',
+            borderWidth: 2,
+            borderDash: [6, 4],
+            label: {
+              display: true,
+              content: fc.label,
+              position: 'start',
+              backgroundColor: '#f59e0b33',
+              color: '#f59e0b',
+              font: { size: 10 },
+              padding: 3,
+            }
+          };
+        }
+      });
+
+      new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: ds.labels,
+          datasets: lineConfigs.map(cfg => ({
+            label: cfg.label,
+            data: ds[cfg.key],
+            borderColor: cfg.color,
+            backgroundColor: cfg.color + '18',
+            borderWidth: cfg.width,
+            borderDash: cfg.dash,
+            pointRadius: ds.labels.length > 30 ? 0 : 2,
+            tension: 0.1,
+            fill: false,
+          })),
+        },
+        options: {
+          responsive: true,
+          interaction: { mode: 'index', intersect: false },
+          plugins: {
+            title: { display: true, text: ds.pairName + ' \u2014 APY Components (' + leverage + 'x)', color: '#c9d1d9' },
+            tooltip: {
+              callbacks: {
+                label: function(ctx) { return ctx.dataset.label + ': ' + ctx.parsed.y.toFixed(2) + '%'; }
+              }
+            },
+            legend: { labels: { color: '#8b949e', usePointStyle: true } },
+            annotation: { annotations: annotations }
+          },
+          scales: {
+            x: { ticks: { color: '#8b949e', maxRotation: 45 }, grid: { color: '#21262d' } },
+            y: {
+              title: { display: true, text: 'APY (%)', color: '#8b949e' },
+              ticks: { color: '#8b949e', callback: function(v) { return v + '%'; } },
+              grid: { color: '#21262d' }
+            }
+          }
+        }
+      });
+    });
+  </script>
+</body>
+</html>

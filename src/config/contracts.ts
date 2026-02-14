@@ -60,6 +60,12 @@ export const PAIRS: Record<string, PairConfig> = {
     collateralSymbol: 'wstETH',
     underlyingPoolId: undefined,
   },
+  PAIR_CURVELEND_SREUSD_CRVUSD: {
+    address: '0xC32B0Cf36e06c790A568667A17DE80cba95A5Aad',
+    name: 'sreUSD/crvUSD',
+    collateralSymbol: 'sreUSD',
+    underlyingPoolId: undefined,
+  },
 };
 
 // Get all pair addresses as lowercase array for SQL queries
