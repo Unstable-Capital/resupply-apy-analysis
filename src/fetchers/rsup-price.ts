@@ -42,7 +42,7 @@ export class RSUPPriceFetcher {
     }
 
     const url = `${DEFILLAMA_COINS_CHART_URL}/${RSUP_COIN_KEY}` +
-      `?start=${startTimestamp}&span=1000&period=1d&searchWidth=3600`;
+      `?start=${startTimestamp}&span=500&period=1d&searchWidth=3600`;
 
     const response = await fetch(url);
     if (!response.ok) {

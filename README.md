@@ -170,9 +170,9 @@ annualizedLoss = 1 - (1 - periodLoss)^(365.25 / periodDays)
 
 ## Data Sources
 
-### 1. Snowflake (Flipside)
+### 1. On-chain Events (RPC or Snowflake)
 
-Primary source for historical on-chain events.
+Primary source for historical on-chain events. **RPC mode** (`sync --rpc`) is recommended — uses `eth_getLogs` in 10k-block chunks. **Snowflake mode** (legacy) uses Flipside's data share, deprecated since Feb 2026. See `docs/data-providers.md` for provider comparison.
 
 | Event | Description | Key Fields |
 |-------|-------------|------------|
@@ -239,19 +239,54 @@ cp .env.example .env
 
 ## CLI Usage
 
-### Sync Commands
-
-#### Sync on-chain events from Snowflake
-
-Fetches pair events (AddInterest, Redeemed, Borrow, Repay), emissions events (EmissionsRateUpdated, EmissionsAllocated, ReceiverWeightsSet, ReceiverAdded), and RSUP mint events in a single query per contract type.
+### Quick Update (bring all data up to date)
 
 ```bash
-# Incremental sync (from last synced block)
-npx ts-node src/index.ts sync
+# 1. Sync on-chain events via RPC
+npx ts-node src/index.ts sync --rpc
 
-# Full sync (from beginning)
-npx ts-node src/index.ts sync --full
+# 2. Sync DefiLlama pool rates + RSUP prices
+npx ts-node src/index.ts sync-rates
+
+# 3. Backfill totalBorrow for new redemptions
+npx ts-node src/index.ts sync-borrows --redemptions-only
+
+# 4. Update emissions metadata from contract
+npx ts-node src/index.ts emissions
 ```
+
+Or as a single command:
+
+```bash
+npx ts-node src/index.ts sync --rpc && npx ts-node src/index.ts sync-rates && npx ts-node src/index.ts sync-borrows --redemptions-only && npx ts-node src/index.ts emissions
+```
+
+For a more thorough update (includes daily totalBorrow snapshots for all pairs):
+
+```bash
+npx ts-node src/index.ts sync --rpc && npx ts-node src/index.ts sync-rates && npx ts-node src/index.ts sync-borrows && npx ts-node src/index.ts emissions
+```
+
+### Sync Commands
+
+#### Sync on-chain events
+
+Fetches pair events (AddInterest, Redeemed, Borrow, Repay), emissions events (EmissionsRateUpdated, EmissionsAllocated, ReceiverWeightsSet, ReceiverAdded), and RSUP mint events.
+
+Two backends available: **RPC** (recommended) uses `eth_getLogs` in 10k-block chunks; **Snowflake** (legacy) uses Flipside's data share (deprecated Feb 2026).
+
+```bash
+# Incremental sync via RPC (recommended)
+npx ts-node src/index.ts sync --rpc
+
+# Full sync via RPC (from deployment block)
+npx ts-node src/index.ts sync --rpc --full
+
+# Legacy: Snowflake sync (requires SNOWFLAKE_* env vars)
+npx ts-node src/index.ts sync
+```
+
+Requires `ETH_RPC_URL` for `--rpc` mode. See `docs/data-providers.md` for provider options.
 
 #### Sync underlying pool rates and RSUP prices from DefiLlama
 
@@ -295,7 +330,8 @@ All sync commands are safe to interrupt and re-run:
 
 | Command | Resume strategy | Concurrency | Notes |
 |---------|----------------|-------------|-------|
-| `sync` | Block-based (`BLOCK_NUMBER > lastBlock`) | N/A (single Snowflake query) | Paginated at 100k events per run; auto-rebuilds interest daily totals cache |
+| `sync --rpc` | Block-based (`lastBlock` from sync_state) | 10k-block chunks, 10 concurrent getBlock | Auto-rebuilds interest daily totals cache |
+| `sync` (Snowflake) | Block-based (`BLOCK_NUMBER > lastBlock`) | N/A (single Snowflake query) | Legacy; paginated at 100k events per run |
 | `sync-rates` | Full re-fetch (idempotent) | Sequential (200ms rate limit) | DefiLlama chart API returns full history |
 | `sync-prices` | From latest stored timestamp | N/A (single API call) | |
 | `sync-borrows` | Gap-aware (scans all missing dates) | Configurable (`--concurrency`, default 20) | Safe to interrupt mid-run; re-run fills gaps |
@@ -466,16 +502,16 @@ npx ts-node src/index.ts status
 Create a `.env` file with the following:
 
 ```bash
-# Required for Snowflake sync
+# Required for RPC sync (sync --rpc), emissions, sync-borrows
+ETH_RPC_URL=https://eth-mainnet.g.alchemy.com/v2/your-api-key
+
+# Required for legacy Snowflake sync (sync without --rpc)
 SNOWFLAKE_ACCOUNT=your_account
 SNOWFLAKE_USERNAME=your_username
 SNOWFLAKE_PASSWORD=your_password
 SNOWFLAKE_DATABASE=flipside_database
 SNOWFLAKE_WAREHOUSE=COMPUTE_WH
 SNOWFLAKE_SCHEMA=CORE
-
-# Required for emissions command and sync-borrows
-ETH_RPC_URL=https://eth-mainnet.g.alchemy.com/v2/your-api-key
 
 # Optional: Database path (default: ./data/resupply.db)
 DATABASE_PATH=./data/resupply.db

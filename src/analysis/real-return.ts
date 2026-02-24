@@ -616,7 +616,7 @@ export class RealReturnAnalyzer {
 
     return [
       '',
-      'Resupply Pairs Summary (Current Rates, 10x Leverage)',
+      `Resupply Pairs Summary (Current Rates, ${DEFAULT_MAX_LEVERAGE}x Leverage)`,
       `RSUP Price: $${rsupPrice.toFixed(4)}`,
       separator,
       header,
@@ -624,7 +624,7 @@ export class RealReturnAnalyzer {
       ...rows,
       separator,
       '',
-      'Formula: Real = Supply * 10 + LevPrt * 9',
+      `Formula: Real = Supply * ${DEFAULT_MAX_LEVERAGE} + LevPrt * ${DEFAULT_MAX_LEVERAGE - 1}`,
       'LevPrt = CRV + RSUP - Borrow - Redemption (net gain on borrowed portion)',
       'Context: TotBorw = latest totalBorrow, CrvTVL = latest Curve Lend pool TVL (all depositors), FeeShr = 30d trailing fee share',
       '',

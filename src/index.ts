@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 
 // Enable proxy support from environment variables (http_proxy, https_proxy)
-import { bootstrap } from 'global-agent';
-bootstrap();
+// Skip when using --rpc flag since global-agent interferes with ethers.js getBlock calls
+if (!process.argv.includes('--rpc')) {
+  require('global-agent').bootstrap();
+}
 
 import { Command } from 'commander';
 import * as dotenv from 'dotenv';
@@ -27,55 +29,106 @@ program
   .description('Calculate real returns from looping in Resupply protocol')
   .version('1.0.0');
 
-// Sync all events from Snowflake (pair events + emissions + RSUP mints)
+// Sync all events from Snowflake or RPC (pair events + emissions + RSUP mints)
 program
   .command('sync')
-  .description('Sync all events from Snowflake (incremental by default)')
+  .description('Sync all events (incremental by default)')
   .option('--full', 'Full sync from beginning (ignore last synced block)')
+  .option('--rpc', 'Use RPC (eth_getLogs) instead of Snowflake')
   .action(async (options) => {
     const dbPath = process.env.DATABASE_PATH || './data/resupply.db';
     const db = new DatabaseClient(dbPath);
 
     try {
       await db.init();
-      const fetcher = createSnowflakeFetcherFromEnv(db);
 
-      // Show current sync status
-      const status = fetcher.getSyncStatus();
-      console.log('\nCurrent sync status:');
-      console.log(`  Pairs: ${status.pairs.lastBlock ? `block ${status.pairs.lastBlock}` : 'never synced'}`);
-      console.log(`  Emissions: ${status.emissionsController.lastBlock ? `block ${status.emissionsController.lastBlock}` : 'never synced'}`);
-      console.log(`  RSUP Token: ${status.rsupToken.lastBlock ? `block ${status.rsupToken.lastBlock}` : 'never synced'}`);
+      if (options.rpc) {
+        // RPC-based sync using eth_getLogs
+        const rpcUrl = process.env.ETH_RPC_URL;
+        if (!rpcUrl) {
+          console.error('Error: ETH_RPC_URL not set in environment');
+          console.error('Set it in .env or export ETH_RPC_URL=<your-rpc-url>');
+          process.exit(1);
+        }
 
-      if (options.full) {
-        console.log('\nRunning FULL sync (this may take a while)...');
+        const { createRPCEventFetcherFromEnv } = await import('./fetchers/rpc-events');
+        const fetcher = createRPCEventFetcherFromEnv(db);
+
+        // Show current sync status
+        const status = fetcher.getSyncStatus();
+        console.log('\nCurrent sync status:');
+        console.log(`  Pairs: ${status.pairs.lastBlock ? `block ${status.pairs.lastBlock}` : 'never synced'}`);
+        console.log(`  Emissions: ${status.emissionsController.lastBlock ? `block ${status.emissionsController.lastBlock}` : 'never synced'}`);
+        console.log(`  RSUP Token: ${status.rsupToken.lastBlock ? `block ${status.rsupToken.lastBlock}` : 'never synced'}`);
+
+        if (options.full) {
+          console.log('\nRunning FULL sync via RPC (this may take a while)...');
+        } else {
+          console.log('\nRunning incremental sync via RPC...');
+        }
+
+        const result = await fetcher.syncEvents({ fullSync: options.full });
+
+        console.log('\n=== Sync Complete ===');
+        console.log(`Pair Events:`);
+        console.log(`  - AddInterest: ${result.pairEvents.interest}`);
+        console.log(`  - Redeemed: ${result.pairEvents.redemptions}`);
+        console.log(`  - Borrow: ${result.pairEvents.borrows}`);
+        console.log(`  - Repay: ${result.pairEvents.repays}`);
+        console.log(`Emissions Events:`);
+        console.log(`  - Rate Updates: ${result.emissionsEvents.rateUpdates}`);
+        console.log(`  - Allocations: ${result.emissionsEvents.allocations}`);
+        console.log(`  - Weight Updates: ${result.emissionsEvents.weightUpdates}`);
+        console.log(`RSUP Mints: ${result.rsupMints}`);
+        console.log(`Last Block: ${result.lastBlock}`);
+
+        // Rebuild pre-aggregated daily interest totals for fast analysis queries
+        if (result.pairEvents.interest > 0) {
+          console.log('\nRebuilding interest daily totals cache...');
+          db.rebuildInterestDailyTotals();
+          console.log('Done.');
+        }
       } else {
-        console.log('\nRunning incremental sync...');
+        // Snowflake-based sync (original path)
+        const fetcher = createSnowflakeFetcherFromEnv(db);
+
+        // Show current sync status
+        const status = fetcher.getSyncStatus();
+        console.log('\nCurrent sync status:');
+        console.log(`  Pairs: ${status.pairs.lastBlock ? `block ${status.pairs.lastBlock}` : 'never synced'}`);
+        console.log(`  Emissions: ${status.emissionsController.lastBlock ? `block ${status.emissionsController.lastBlock}` : 'never synced'}`);
+        console.log(`  RSUP Token: ${status.rsupToken.lastBlock ? `block ${status.rsupToken.lastBlock}` : 'never synced'}`);
+
+        if (options.full) {
+          console.log('\nRunning FULL sync (this may take a while)...');
+        } else {
+          console.log('\nRunning incremental sync...');
+        }
+
+        const result = await fetcher.syncEvents({ fullSync: options.full });
+
+        console.log('\n=== Sync Complete ===');
+        console.log(`Pair Events:`);
+        console.log(`  - AddInterest: ${result.pairEvents.interest}`);
+        console.log(`  - Redeemed: ${result.pairEvents.redemptions}`);
+        console.log(`  - Borrow: ${result.pairEvents.borrows}`);
+        console.log(`  - Repay: ${result.pairEvents.repays}`);
+        console.log(`Emissions Events:`);
+        console.log(`  - Rate Updates: ${result.emissionsEvents.rateUpdates}`);
+        console.log(`  - Allocations: ${result.emissionsEvents.allocations}`);
+        console.log(`  - Weight Updates: ${result.emissionsEvents.weightUpdates}`);
+        console.log(`RSUP Mints: ${result.rsupMints}`);
+        console.log(`Last Block: ${result.lastBlock}`);
+
+        // Rebuild pre-aggregated daily interest totals for fast analysis queries
+        if (result.pairEvents.interest > 0) {
+          console.log('\nRebuilding interest daily totals cache...');
+          db.rebuildInterestDailyTotals();
+          console.log('Done.');
+        }
+
+        await fetcher.close();
       }
-
-      const result = await fetcher.syncEvents({ fullSync: options.full });
-
-      console.log('\n=== Sync Complete ===');
-      console.log(`Pair Events:`);
-      console.log(`  - AddInterest: ${result.pairEvents.interest}`);
-      console.log(`  - Redeemed: ${result.pairEvents.redemptions}`);
-      console.log(`  - Borrow: ${result.pairEvents.borrows}`);
-      console.log(`  - Repay: ${result.pairEvents.repays}`);
-      console.log(`Emissions Events:`);
-      console.log(`  - Rate Updates: ${result.emissionsEvents.rateUpdates}`);
-      console.log(`  - Allocations: ${result.emissionsEvents.allocations}`);
-      console.log(`  - Weight Updates: ${result.emissionsEvents.weightUpdates}`);
-      console.log(`RSUP Mints: ${result.rsupMints}`);
-      console.log(`Last Block: ${result.lastBlock}`);
-
-      // Rebuild pre-aggregated daily interest totals for fast analysis queries
-      if (result.pairEvents.interest > 0) {
-        console.log('\nRebuilding interest daily totals cache...');
-        db.rebuildInterestDailyTotals();
-        console.log('Done.');
-      }
-
-      await fetcher.close();
     } catch (error) {
       if (error instanceof Error && error.message.includes('SNOWFLAKE_')) {
         console.error(`Error: ${error.message}`);
@@ -84,7 +137,7 @@ program
         console.error('  SNOWFLAKE_USERNAME - Your Snowflake username');
         console.error('  SNOWFLAKE_PASSWORD - Your Snowflake password');
         console.error('  SNOWFLAKE_DATABASE - The Flipside database name');
-        console.error('\nSee .env.example for details.');
+        console.error('\nOr use --rpc flag with ETH_RPC_URL to sync via RPC instead.');
       } else {
         console.error('Sync failed:', error);
       }
@@ -348,16 +401,18 @@ program
         process.exit(1);
       }
 
-      // Slice period into non-overlapping windows
+      // Slice period into non-overlapping windows, anchored from the end date
+      // so the most recent window is always a full window
       const windowMs = windowDays * 24 * 60 * 60 * 1000;
       const results: import('./types').RealReturnResult[] = [];
-      let windowStart = totalStart;
 
       const t0 = Date.now();
 
-      while (windowStart < totalEnd) {
-        let windowEnd = new Date(windowStart.getTime() + windowMs);
-        if (windowEnd > totalEnd) windowEnd = totalEnd;
+      // Work backwards from totalEnd
+      let windowEnd = totalEnd;
+      while (windowEnd > totalStart) {
+        let windowStart = new Date(windowEnd.getTime() - windowMs);
+        if (windowStart < totalStart) windowStart = totalStart;
 
         // Skip windows smaller than 7 days (except if it's the only window)
         const daySpan = (windowEnd.getTime() - windowStart.getTime()) / (24 * 60 * 60 * 1000);
@@ -373,8 +428,11 @@ program
           results.push(result);
         }
 
-        windowStart = windowEnd;
+        windowEnd = windowStart;
       }
+
+      // Reverse so results are chronological (oldest first)
+      results.reverse();
 
       const elapsed = Date.now() - t0;
 

@@ -148,6 +148,7 @@ ${bodyRows}
     APY = Supply &times; ${levDisplay} + (CRV + RSUP &minus; Borrow) &times; ${levMinus1} &middot;
     APY net redmpn = Supply &times; ${levDisplay} + LevPrt &times; ${levMinus1} &middot;
     LevPrt = CRV + RSUP &minus; Borrow &minus; Redemption
+    <br>Fee regime: 0.5% &rarr; 0.2% on 2025-07-17 &middot; 0.2% &rarr; 0.05% on 2026-02-07
   </p>
 ${sectionsHTML}
 

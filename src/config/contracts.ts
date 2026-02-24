@@ -194,7 +194,7 @@ export const eventInterfaces = {
 // =============================================================================
 
 // Default max leverage for Resupply pairs (can be refined per pair)
-export const DEFAULT_MAX_LEVERAGE = 10;
+export const DEFAULT_MAX_LEVERAGE = 13.3;
 
 // Rate precision (Resupply uses 1e18 for rates)
 export const RATE_PRECISION = BigInt(10 ** 18);
